@@ -87,10 +87,11 @@ def _as_bool(value: object) -> bool | None:
     return None
 
 
-def _wants_async(request: Request, explicit: bool | None) -> bool:
-    if explicit is True:
+def _wants_async(request: Request, explicit: object | None) -> bool:
+    parsed = _as_bool(explicit)
+    if parsed is True:
         return True
-    if explicit is False:
+    if parsed is False:
         return False
     prefer = (request.headers.get("prefer") or "").lower()
     return "respond-async" in prefer

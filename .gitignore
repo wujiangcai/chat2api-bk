@@ -34,3 +34,13 @@ docker-compose-local.yml
 
 # Git cache
 git_cache/
+# mihomo 节点池：本地真实订阅配置不入库
+deploy/mihomo/pool.json
+deploy/mihomo/config.yaml
+deploy/mihomo/.pool_state.json
+
+# Backup and sync files
+*.bak
+*.bak-*
+_remote_sync/
+

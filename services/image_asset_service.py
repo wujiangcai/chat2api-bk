@@ -42,6 +42,25 @@ def _date_from_iso(value: object) -> str:
         return text[:10]
 
 
+def _to_webp(image_data: bytes, quality: int = 92) -> tuple[bytes, str, str]:
+    try:
+        with Image.open(BytesIO(image_data)) as im:
+            if im.mode not in ("RGB", "RGBA"):
+                im = im.convert("RGBA" if "A" in im.mode or "transparency" in im.info else "RGB")
+            buf = BytesIO()
+            im.save(buf, format="WEBP", quality=quality, method=6)
+            webp_bytes = buf.getvalue()
+            if len(webp_bytes) <= int(len(image_data) * 0.9):
+                return webp_bytes, "image/webp", ".webp"
+    except Exception:
+        pass
+    return image_data, "image/png", ".png"
+
+
+def _optimize_image(image_data: bytes, quality: int = 92) -> tuple[bytes, str, str]:
+    return _to_webp(image_data, quality=quality)
+
+
 class ImageAssetService:
     """Image asset metadata + object storage.
 
@@ -90,6 +109,8 @@ class ImageAssetService:
         if not asset_id:
             return None
         created_at = _clean(raw.get("created_at")) or _now_iso()
+        object_key = _clean(raw.get("object_key")) or None
+        original_key = _clean(raw.get("original_key")) or object_key
         return {
             "id": asset_id,
             "owner": self._normalize_owner(raw.get("owner")),
@@ -98,7 +119,8 @@ class ImageAssetService:
             "model": _clean(raw.get("model")) or None,
             "prompt_hash": _clean(raw.get("prompt_hash")) or None,
             "prompt_preview": _clean(raw.get("prompt_preview")) or "",
-            "object_key": _clean(raw.get("object_key")) or None,
+            "object_key": object_key,
+            "original_key": original_key,
             "storage_backend": _clean(raw.get("storage_backend")) or None,
             "mime_type": _clean(raw.get("mime_type")) or "image/png",
             "size_bytes": max(0, _safe_int(raw.get("size_bytes"), 0)),
@@ -146,6 +168,7 @@ class ImageAssetService:
 
     def _public_asset(self, asset: dict[str, object], *, base_url: str = "") -> dict[str, object]:
         object_key = _clean(asset.get("object_key"))
+        original_key = _clean(asset.get("original_key")) or object_key
         created_date = _date_from_iso(asset.get("created_at"))
         return {
             "id": asset.get("id"),
@@ -156,8 +179,10 @@ class ImageAssetService:
             "prompt_hash": asset.get("prompt_hash"),
             "prompt_preview": asset.get("prompt_preview"),
             "object_key": object_key or None,
+            "original_key": original_key or None,
             "storage_backend": asset.get("storage_backend"),
             "url": self.object_storage.public_url(object_key, base_url=base_url) if object_key else "",
+            "original_url": self.object_storage.public_url(original_key, base_url=base_url) if original_key else "",
             "mime_type": asset.get("mime_type"),
             "size_bytes": asset.get("size_bytes"),
             "width": asset.get("width"),
@@ -179,6 +204,14 @@ class ImageAssetService:
                 return image.size
         except Exception:
             return 0, 0
+
+    @staticmethod
+    def _to_webp(image_data: bytes, quality: int = 92) -> tuple[bytes, str, str]:
+        return _to_webp(image_data, quality=quality)
+
+    @staticmethod
+    def _optimize_image(image_data: bytes, quality: int = 92) -> tuple[bytes, str, str]:
+        return _to_webp(image_data, quality=quality)
 
     @staticmethod
     def _decode_b64(value: object) -> bytes | None:
@@ -246,8 +279,15 @@ class ImageAssetService:
             if not image_data:
                 continue
             asset_id = self.new_asset_id()
-            object_key = f"{day}/{asset_id}.png"
-            stored_key = self.object_storage.put_object(object_key, image_data, "image/png")
+            original_key = self.object_storage.put_object(f"{day}/{asset_id}.png", image_data, "image/png")
+            webp_bytes, mime_type, ext = self._to_webp(image_data)
+            if ext == ".webp":
+                object_key = self.object_storage.put_object(f"{day}/{asset_id}.webp", webp_bytes, "image/webp")
+                stored_bytes = webp_bytes
+            else:
+                object_key = original_key
+                stored_bytes = image_data
+                mime_type = "image/png"
             width, height = self._image_dimensions(image_data)
             asset = {
                 "id": asset_id,
@@ -257,10 +297,11 @@ class ImageAssetService:
                 "model": _clean(model) or None,
                 "prompt_hash": prompt_hash,
                 "prompt_preview": prompt_preview,
-                "object_key": stored_key,
+                "object_key": object_key,
+                "original_key": original_key,
                 "storage_backend": getattr(self.object_storage, "backend", "unknown"),
-                "mime_type": "image/png",
-                "size_bytes": len(image_data),
+                "mime_type": mime_type,
+                "size_bytes": len(stored_bytes),
                 "width": width,
                 "height": height,
                 "status": "active",
@@ -319,9 +360,15 @@ class ImageAssetService:
                 next_asset["status"] = "deleted"
                 next_asset["deleted_at"] = _now_iso()
                 object_key = _clean(next_asset.get("object_key"))
+                original_key = _clean(next_asset.get("original_key"))
                 if object_key:
                     try:
                         self.object_storage.delete_object(object_key)
+                    except Exception:
+                        pass
+                if original_key and original_key != object_key:
+                    try:
+                        self.object_storage.delete_object(original_key)
                     except Exception:
                         pass
                 self._assets[index] = next_asset
@@ -344,10 +391,16 @@ class ImageAssetService:
                         continue
                 next_asset = dict(asset)
                 object_key = _clean(next_asset.get("object_key"))
+                original_key = _clean(next_asset.get("original_key"))
+                keys_to_delete = []
                 if object_key:
+                    keys_to_delete.append(object_key)
+                if original_key and original_key != object_key:
+                    keys_to_delete.append(original_key)
+                for key in keys_to_delete:
                     try:
-                        size = self._object_size(object_key)
-                        self.object_storage.delete_object(object_key)
+                        size = self._object_size(key)
+                        self.object_storage.delete_object(key)
                         if size > 0:
                             freed_bytes += size
                             removed_files += 1

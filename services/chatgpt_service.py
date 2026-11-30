@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+from io import BytesIO
 import re
 import time
 import uuid
@@ -9,12 +10,19 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator
 
 from fastapi import HTTPException
+from PIL import Image
 
 from services.account_service import AccountService
 from services.anthropic_protocol import preprocess_payload
 from services.config import config
 from services.log_service import LOG_TYPE_ACCOUNT, log_service
-from services.openai_backend_api import CODEX_IMAGE_MODEL, OpenAIBackendAPI
+from services.openai_backend_api import (
+    CODEX_IMAGE_MODEL,
+    OpenAIBackendAPI,
+    ContentPolicyViolationError,
+    is_content_policy_violation,
+)
+from utils.friendly_error import is_cloudflare_block
 from utils.helper import (
     IMAGE_MODELS,
     anonymize_token,
@@ -44,16 +52,50 @@ def is_token_invalid_error(message: str) -> bool:
     )
 
 
+# CF 拦截不消耗配额（已跳过记账）、换出口 IP 重试成本极低 —— 单独放宽上限；
+# 普通错误仍按账号数决定（避免掩盖真故障）。
+_CF_MAX_RETRIES = 10
+
+
+def _optimize_image_bytes(image_data: bytes, quality: int = 92) -> tuple[bytes, str]:
+    try:
+        with Image.open(BytesIO(image_data)) as im:
+            if im.mode not in ("RGB", "RGBA"):
+                im = im.convert("RGBA" if "A" in im.mode or "transparency" in im.info else "RGB")
+            buf = BytesIO()
+            im.save(buf, format="WEBP", quality=quality, method=6)
+            webp_bytes = buf.getvalue()
+            if len(webp_bytes) <= int(len(image_data) * 0.9):
+                return webp_bytes, ".webp"
+    except Exception:
+        pass
+    return image_data, ".png"
+
+
 def _save_image_bytes(image_data: bytes, base_url: str | None = None) -> str:
     config.cleanup_old_images()
     file_hash = hashlib.md5(image_data).hexdigest()
     timestamp = int(time.time())
-    filename = f"{timestamp}_{file_hash}.png"
     relative_dir = Path(time.strftime("%Y"), time.strftime("%m"), time.strftime("%d"))
-    file_path = config.images_dir / relative_dir / filename
-    file_path.parent.mkdir(parents=True, exist_ok=True)
-    file_path.write_bytes(image_data)
-    return f"{(base_url or config.base_url)}/images/{relative_dir.as_posix()}/{filename}"
+    target_dir = config.images_dir / relative_dir
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    png_filename = f"{timestamp}_{file_hash}.png"
+    png_path = target_dir / png_filename
+    png_path.write_bytes(image_data)
+
+    display_filename = png_filename
+    try:
+        webp_bytes, ext = _optimize_image_bytes(image_data)
+        if ext == ".webp":
+            webp_filename = f"{timestamp}_{file_hash}.webp"
+            webp_path = target_dir / webp_filename
+            webp_path.write_bytes(webp_bytes)
+            display_filename = webp_filename
+    except Exception:
+        pass
+
+    return f"{(base_url or config.base_url)}/images/{relative_dir.as_posix()}/{display_filename}"
 
 
 def _extract_response_image(input_value: object) -> tuple[bytes, str] | None:
@@ -645,15 +687,22 @@ class ChatGPTService:
                     break
                 except Exception as exc:
                     attempts += 1
-                    account = self.account_service.mark_image_result(request_token, success=False)
+                    is_cf = is_cloudflare_block(str(exc))
+                    is_policy = isinstance(exc, ContentPolicyViolationError) or is_content_policy_violation(str(exc))
+                    # CF 拦截与内容风控都不是账号损坏 —— 不能记到账号头上，避免 auto_disabled
+                    if is_cf or is_policy:
+                        account = None
+                    else:
+                        account = self.account_service.mark_image_result(request_token, success=False)
                     message = str(exc)
                     last_error = message
                     logger.warning({
                         "event": "image_generate_fail",
                         "request_token": request_token,
                         "error": message,
-                        "quota": account.get("quota") if account else "unknown",
-                        "status": account.get("status") if account else "unknown",
+                        "is_policy": is_policy,
+                        "quota": account.get("quota") if account else "protected",
+                        "status": account.get("status") if account else "protected",
                     })
                     if is_token_invalid_error(message):
                         self._remove_invalid_token(request_token, "image_generate")
@@ -667,7 +716,22 @@ class ChatGPTService:
                             "request_token": request_token,
                             "consecutive_fail": account.get("consecutive_fail"),
                         })
-                    if attempts < max_retries and self.account_service.has_available_account():
+                    if is_policy:
+                        # 内容风控：仅当可能为 OpenAI 误报(skipped_mainline等)时换号试 1 次，否则直接报错终止，不轮询雪崩
+                        policy_retry_cap = 2
+                        if attempts < policy_retry_cap and self.account_service.has_available_account():
+                            logger.info({
+                                "event": "image_generate_policy_retry_once",
+                                "index": index,
+                                "attempt": attempts,
+                                "last_error": message,
+                            })
+                            continue
+                        break
+                    # CF 拦截不消耗配额，换出口 IP 重试成本极低 —— 单独放宽上限；
+                    # 其它错误仍按账号数封顶，避免掩盖真正的故障。
+                    retry_cap = _CF_MAX_RETRIES if is_cf else max_retries
+                    if attempts < retry_cap and self.account_service.has_available_account():
                         logger.warning({
                             "event": "image_generate_retry",
                             "index": index,
@@ -728,6 +792,7 @@ class ChatGPTService:
                         return
                     raise ImageGenerationError(last_error or "image generation failed") from exc
 
+                self.account_service.mark_token_busy(request_token, True)
                 logger.info({
                     "event": "image_generate_stream_start",
                     "request_token": request_token,
@@ -768,15 +833,22 @@ class ChatGPTService:
                     break
                 except Exception as exc:
                     attempts += 1
-                    account = self.account_service.mark_image_result(request_token, success=False)
+                    is_cf = is_cloudflare_block(str(exc))
+                    is_policy = isinstance(exc, ContentPolicyViolationError) or is_content_policy_violation(str(exc))
+                    # CF 拦截与内容风控都不是账号损坏 —— 不能记到账号头上，避免 auto_disabled
+                    if is_cf or is_policy:
+                        account = None
+                    else:
+                        account = self.account_service.mark_image_result(request_token, success=False)
                     message = str(exc)
                     last_error = message
                     logger.warning({
                         "event": "image_generate_stream_fail",
                         "request_token": request_token,
                         "error": message,
-                        "quota": account.get("quota") if account else "unknown",
-                        "status": account.get("status") if account else "unknown",
+                        "is_policy": is_policy,
+                        "quota": account.get("quota") if account else "protected",
+                        "status": account.get("status") if account else "protected",
                     })
                     if not emitted_for_request:
                         if is_token_invalid_error(message):
@@ -791,7 +863,21 @@ class ChatGPTService:
                                 "request_token": request_token,
                                 "consecutive_fail": account.get("consecutive_fail"),
                             })
-                        if attempts < max_retries and self.account_service.has_available_account():
+                        if is_policy:
+                            policy_retry_cap = 2
+                            if attempts < policy_retry_cap and self.account_service.has_available_account():
+                                logger.info({
+                                    "event": "image_generate_stream_policy_retry_once",
+                                    "index": index,
+                                    "attempt": attempts,
+                                    "last_error": message,
+                                })
+                                continue
+                            raise ImageGenerationError(last_error or "image generation failed") from exc
+                        # CF 拦截不消耗配额，换出口 IP 重试成本极低 —— 单独放宽上限；
+                        # 其它错误仍按账号数封顶，避免掩盖真正的故障。
+                        retry_cap = _CF_MAX_RETRIES if is_cf else max_retries
+                        if attempts < retry_cap and self.account_service.has_available_account():
                             logger.warning({
                                 "event": "image_generate_stream_retry",
                                 "index": index,
@@ -801,6 +887,8 @@ class ChatGPTService:
                             })
                             continue
                     raise ImageGenerationError(last_error or "image generation failed") from exc
+                finally:
+                    self.account_service.mark_token_busy(request_token, False)
 
     def edit_with_pool(
             self,
@@ -867,15 +955,22 @@ class ChatGPTService:
                     break
                 except Exception as exc:
                     attempts += 1
-                    account = self.account_service.mark_image_result(request_token, success=False)
+                    is_cf = is_cloudflare_block(str(exc))
+                    is_policy = isinstance(exc, ContentPolicyViolationError) or is_content_policy_violation(str(exc))
+                    # CF 拦截与内容风控都不是账号损坏 —— 不能记到账号头上，避免 auto_disabled
+                    if is_cf or is_policy:
+                        account = None
+                    else:
+                        account = self.account_service.mark_image_result(request_token, success=False)
                     message = str(exc)
                     last_error = message
                     logger.warning({
                         "event": "image_edit_fail",
                         "request_token": request_token,
                         "error": message,
-                        "quota": account.get("quota") if account else "unknown",
-                        "status": account.get("status") if account else "unknown",
+                        "is_policy": is_policy,
+                        "quota": account.get("quota") if account else "protected",
+                        "status": account.get("status") if account else "protected",
                     })
                     if is_token_invalid_error(message):
                         self._remove_invalid_token(request_token, "image_edit")
@@ -889,7 +984,22 @@ class ChatGPTService:
                             "request_token": request_token,
                             "consecutive_fail": account.get("consecutive_fail"),
                         })
-                    if attempts < max_retries and self.account_service.has_available_account():
+                    if is_policy:
+                        # 内容风控：仅当可能为 OpenAI 误报(skipped_mainline等)时换号试 1 次，否则直接报错终止，不轮询雪崩
+                        policy_retry_cap = 2
+                        if attempts < policy_retry_cap and self.account_service.has_available_account():
+                            logger.info({
+                                "event": "image_edit_policy_retry_once",
+                                "index": index,
+                                "attempt": attempts,
+                                "last_error": message,
+                            })
+                            continue
+                        break
+                    # CF 拦截不消耗配额，换出口 IP 重试成本极低 —— 单独放宽上限；
+                    # 其它错误仍按账号数封顶，避免掩盖真正的故障。
+                    retry_cap = _CF_MAX_RETRIES if is_cf else max_retries
+                    if attempts < retry_cap and self.account_service.has_available_account():
                         logger.warning({
                             "event": "image_edit_retry",
                             "index": index,
@@ -946,6 +1056,7 @@ class ChatGPTService:
                         return
                     raise ImageGenerationError(last_error or "image edit failed") from exc
 
+                self.account_service.mark_token_busy(request_token, True)
                 logger.info({
                     "event": "image_edit_stream_start",
                     "request_token": request_token,
@@ -988,15 +1099,22 @@ class ChatGPTService:
                     break
                 except Exception as exc:
                     attempts += 1
-                    account = self.account_service.mark_image_result(request_token, success=False)
+                    is_cf = is_cloudflare_block(str(exc))
+                    is_policy = isinstance(exc, ContentPolicyViolationError) or is_content_policy_violation(str(exc))
+                    # CF 拦截与内容风控都不是账号损坏 —— 不能记到账号头上，避免 auto_disabled
+                    if is_cf or is_policy:
+                        account = None
+                    else:
+                        account = self.account_service.mark_image_result(request_token, success=False)
                     message = str(exc)
                     last_error = message
                     logger.warning({
                         "event": "image_edit_stream_fail",
                         "request_token": request_token,
                         "error": message,
-                        "quota": account.get("quota") if account else "unknown",
-                        "status": account.get("status") if account else "unknown",
+                        "is_policy": is_policy,
+                        "quota": account.get("quota") if account else "protected",
+                        "status": account.get("status") if account else "protected",
                     })
                     if not emitted_for_request:
                         if is_token_invalid_error(message):
@@ -1011,7 +1129,21 @@ class ChatGPTService:
                                 "request_token": request_token,
                                 "consecutive_fail": account.get("consecutive_fail"),
                             })
-                        if attempts < max_retries and self.account_service.has_available_account():
+                        if is_policy:
+                            policy_retry_cap = 2
+                            if attempts < policy_retry_cap and self.account_service.has_available_account():
+                                logger.info({
+                                    "event": "image_edit_stream_policy_retry_once",
+                                    "index": index,
+                                    "attempt": attempts,
+                                    "last_error": message,
+                                })
+                                continue
+                            raise ImageGenerationError(last_error or "image edit failed") from exc
+                        # CF 拦截不消耗配额，换出口 IP 重试成本极低 —— 单独放宽上限；
+                        # 其它错误仍按账号数封顶，避免掩盖真正的故障。
+                        retry_cap = _CF_MAX_RETRIES if is_cf else max_retries
+                        if attempts < retry_cap and self.account_service.has_available_account():
                             logger.warning({
                                 "event": "image_edit_stream_retry",
                                 "index": index,
@@ -1021,6 +1153,8 @@ class ChatGPTService:
                             })
                             continue
                     raise ImageGenerationError(last_error or "image edit failed") from exc
+                finally:
+                    self.account_service.mark_token_busy(request_token, False)
 
     @staticmethod
     def _stream_completion_response(result: dict[str, object]) -> Iterator[dict[str, object]]:
@@ -1102,6 +1236,7 @@ class ChatGPTService:
             except RuntimeError as exc:
                 raise HTTPException(status_code=502, detail={"error": str(exc)}) from exc
 
+            self.account_service.mark_token_busy(request_token, True)
             logger.info({
                 "event": "image_stream_start",
                 "request_token": request_token,
@@ -1127,15 +1262,22 @@ class ChatGPTService:
                 return
             except Exception as exc:
                 attempts += 1
-                account = self.account_service.mark_image_result(request_token, success=False)
+                is_cf = is_cloudflare_block(str(exc))
+                is_policy = isinstance(exc, ContentPolicyViolationError) or is_content_policy_violation(str(exc))
+                # 同上：CF 拦截与内容风控不计账号失败。
+                if is_cf or is_policy:
+                    account = None
+                else:
+                    account = self.account_service.mark_image_result(request_token, success=False)
                 message = str(exc)
                 last_error = message
                 logger.warning({
                     "event": "image_stream_fail",
                     "request_token": request_token,
                     "error": message,
-                    "quota": account.get("quota") if account else "unknown",
-                    "status": account.get("status") if account else "unknown",
+                    "is_policy": is_policy,
+                    "quota": account.get("quota") if account else "protected",
+                    "status": account.get("status") if account else "protected",
                 })
                 if not emitted:
                     if is_token_invalid_error(message):
@@ -1150,7 +1292,20 @@ class ChatGPTService:
                             "request_token": request_token,
                             "consecutive_fail": account.get("consecutive_fail"),
                         })
-                    if attempts < max_retries and self.account_service.has_available_account():
+                    if is_policy:
+                        policy_retry_cap = 2
+                        if attempts < policy_retry_cap and self.account_service.has_available_account():
+                            logger.info({
+                                "event": "image_stream_policy_retry_once",
+                                "attempt": attempts,
+                                "last_error": message,
+                            })
+                            continue
+                        raise HTTPException(status_code=400, detail={"error": last_error or "content policy violation"}) from exc
+                    # CF 拦截不消耗配额，换出口 IP 重试成本极低 —— 单独放宽上限；
+                    # 其它错误仍按账号数封顶，避免掩盖真正的故障。
+                    retry_cap = _CF_MAX_RETRIES if is_cf else max_retries
+                    if attempts < retry_cap and self.account_service.has_available_account():
                         logger.warning({
                             "event": "image_stream_retry",
                             "attempt": attempts,
@@ -1159,6 +1314,8 @@ class ChatGPTService:
                         })
                         continue
                 raise HTTPException(status_code=502, detail={"error": last_error or "image generation failed"}) from exc
+            finally:
+                self.account_service.mark_token_busy(request_token, False)
 
     def _create_text_chat_completion(self, body: dict[str, object]) -> dict[str, object]:
         model = str(body.get("model") or "auto").strip() or "auto"

@@ -44,7 +44,6 @@ COPY pyproject.toml uv.lock ./
 RUN uv sync --no-dev --no-install-project --extra s3 --extra redis
 
 COPY main.py ./
-COPY config.json ./
 COPY VERSION ./
 COPY api ./api
 COPY services ./services

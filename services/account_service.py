@@ -12,6 +12,7 @@ from typing import Any, Iterator
 from datetime import datetime, timezone
 
 from curl_cffi.requests import Session
+from services.fingerprint import resolve
 
 from services.config import config
 from services.log_service import (
@@ -22,8 +23,37 @@ from services.proxy_service import proxy_settings
 from services.storage.base import StorageBackend
 from utils.helper import anonymize_token
 
+if not hasattr(proxy_settings, "get_proxy_url"):
+    proxy_settings.get_proxy_url = lambda: config.get_proxy_settings()
+
+
+def _extract_jwt_exp(token: str) -> int | None:
+    if not isinstance(token, str):
+        return None
+    raw = token.strip()
+    if not raw:
+        return None
+    parts = raw.split(".")
+    if len(parts) < 2:
+        return None
+    payload = parts[1]
+    payload += "=" * ((4 - len(payload) % 4) % 4)
+    try:
+        decoded = base64.urlsafe_b64decode(payload.encode("utf-8"))
+        data = json.loads(decoded.decode("utf-8"))
+        if not isinstance(data, dict):
+            return None
+        exp = data.get("exp")
+        if exp is None or isinstance(exp, bool):
+            return None
+        return int(exp)
+    except Exception:
+        return None
+
 
 class AccountService:
+    _extract_jwt_exp = staticmethod(_extract_jwt_exp)
+
     ACCOUNT_TYPE_MAP = {
         "free": "Free",
         "plus": "Plus",
@@ -49,11 +79,14 @@ class AccountService:
     def _clean_token(value: Any) -> str:
         return str(value or "").strip()
 
-    def _clean_tokens(self, tokens: list[str]) -> list[str]:
+    def _clean_tokens(self, tokens: list[Any]) -> list[str]:
         cleaned: list[str] = []
         seen = set()
         for token in tokens:
-            value = self._clean_token(token)
+            if isinstance(token, dict):
+                value = self._clean_token(token.get("access_token"))
+            else:
+                value = self._clean_token(token)
             if value and value not in seen:
                 seen.add(value)
                 cleaned.append(value)
@@ -196,6 +229,14 @@ class AccountService:
         normalized["disabled"] = bool(normalized.get("disabled"))
         normalized["consecutive_fail"] = int(normalized.get("consecutive_fail") or 0)
         normalized["last_used_at"] = normalized.get("last_used_at")
+        refresh_token = self._clean_token(normalized.get("refresh_token")) or None
+        normalized["refresh_token"] = refresh_token
+        client_id = self._clean_token(normalized.get("client_id")) or "app_EMoamEEZ73f0CkXaXp7hrann"
+        normalized["client_id"] = client_id
+        if "refresh_token_invalid" in normalized:
+            normalized["refresh_token_invalid"] = bool(normalized.get("refresh_token_invalid"))
+        normalized["password"] = self._clean_token(normalized.get("password")) or None
+        normalized["totp_secret"] = self._clean_token(normalized.get("totp_secret")) or None
         return normalized
 
     @staticmethod
@@ -220,7 +261,9 @@ class AccountService:
     def _build_remote_headers(self, access_token: str) -> tuple[dict[str, str], str]:
         account = self.get_account(access_token) or {}
         user_agent = self._clean_token(account.get("user-agent") or account.get("user_agent"))
-        impersonate = self._clean_token(account.get("impersonate")) or "chrome124"
+        # 指纹三件套必须同源：impersonate 决定 TLS 握手，UA 由它派生，
+        # sec-ch-ua* 交给 curl_cffi profile 注入（手动写必然与握手矛盾）。
+        impersonate, _ua = resolve(self._clean_token(account.get("impersonate")) or None)
         headers = {
             "authorization": f"Bearer {access_token}",
             "accept": "*/*",
@@ -232,13 +275,9 @@ class AccountService:
             "sec-fetch-dest": "empty",
             "sec-fetch-mode": "cors",
             "sec-fetch-site": "same-origin",
-            "user-agent": user_agent
-                          or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                             "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-            "sec-ch-ua": self._clean_token(account.get("sec-ch-ua"))
-                         or '"Google Chrome";v="147", "Not.A/Brand";v="8", "Chromium";v="147"',
-            "sec-ch-ua-mobile": self._clean_token(account.get("sec-ch-ua-mobile")) or "?0",
-            "sec-ch-ua-platform": self._clean_token(account.get("sec-ch-ua-platform")) or '"Windows"',
+            # 原来是写死的 "Windows ... Chrome/131"，而 impersonate 是 chrome120
+            # （平台还是 macOS）—— UA 与 TLS 指纹互相矛盾，典型的机器人特征。
+            "user-agent": user_agent or _ua,
         }
         device_id = self._clean_token(account.get("oai-device-id") or account.get("oai_device_id"))
         session_id = self._clean_token(account.get("oai-session-id") or account.get("oai_session_id"))
@@ -267,6 +306,12 @@ class AccountService:
                 "disabled": bool(account.get("disabled")),
                 "consecutiveFail": int(account.get("consecutive_fail") or 0),
                 "lastUsedAt": account.get("last_used_at"),
+                "hasRefreshToken": bool(account.get("refresh_token")),
+                "has_refresh_token": bool(account.get("refresh_token")),
+                "refresh_token": anonymize_token(account.get("refresh_token")) if account.get("refresh_token") else None,
+                "client_id": account.get("client_id") or "app_EMoamEEZ73f0CkXaXp7hrann",
+                "hasPassword": bool(account.get("password")),
+                "hasTotp": bool(account.get("totp_secret")),
             }
             for account in accounts
             if (access_token := self._clean_token(account.get("access_token")))
@@ -304,7 +349,30 @@ class AccountService:
         except Exception as exc:
             message = str(exc)
             print(f"[account-available] refresh token={token_ref} fail {message}")
-            if "/backend-api/me failed: HTTP 401" in message:
+            is_401 = "HTTP 401" in message or " 401" in message or getattr(exc, "status_code", None) == 401
+            if is_401:
+                account = self.get_account(access_token)
+                if account and self._clean_token(account.get("refresh_token")):
+                    print(f"[account-available] token={token_ref} got 401, attempting oauth self-healing...")
+                    try:
+                        healed = self.refresh_account_oauth(access_token)
+                    except Exception as heal_exc:
+                        print(f"[account-available] oauth self-healing error: {heal_exc}")
+                        healed = None
+                    if healed:
+                        print(f"[account-available] token={token_ref} self-healed successfully")
+                        return healed
+                account = self.get_account(access_token)
+                if account and account.get("password") and account.get("totp_secret"):
+                    print(f"[account-available] token={token_ref} attempting protocol relogin self-healing...")
+                    try:
+                        healed = self.relogin_account_protocol(access_token)
+                    except Exception as heal_exc:
+                        print(f"[account-available] protocol self-healing error: {heal_exc}")
+                        healed = None
+                    if healed:
+                        print(f"[account-available] token={token_ref} self-healed via protocol successfully")
+                        return healed
                 if config.auto_remove_invalid_accounts and self.remove_token(access_token):
                     log_service.add(LOG_TYPE_ACCOUNT, "自动移除异常账号", {"source": "refresh_account_state", "token": token_ref})
                     return None
@@ -317,6 +385,295 @@ class AccountService:
                 )
             return None
         return self.update_account(access_token, remote_info)
+
+    def refresh_account_oauth(self, access_token: str) -> dict | None:
+        access_token = self._clean_token(access_token)
+        if not access_token:
+            return None
+
+        account = self.get_account(access_token)
+        if not account:
+            return None
+
+        refresh_token = self._clean_token(account.get("refresh_token"))
+        if not refresh_token:
+            return None
+
+        client_id = self._clean_token(account.get("client_id")) or "app_EMoamEEZ73f0CkXaXp7hrann"
+
+        token_ref = anonymize_token(access_token)
+        print(f"[account-oauth-refresh] start token={token_ref}")
+
+        impersonate, _ua = resolve(self._clean_token(account.get("impersonate")) or None)
+        session = Session(**proxy_settings.build_session_kwargs(impersonate=impersonate, verify=True))
+        try:
+            payload = {
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_token,
+                "client_id": client_id,
+            }
+            headers = {
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Accept": "application/json",
+            }
+            response = session.post(
+                "https://auth.openai.com/oauth/token",
+                data=payload,
+                headers=headers,
+                timeout=30,
+            )
+        except Exception as exc:
+            print(f"[account-oauth-refresh] request exception: {exc}")
+            log_service.add(
+                LOG_TYPE_ACCOUNT,
+                "OAuth换新请求异常",
+                {"token": token_ref, "error": str(exc)},
+            )
+            return None
+        finally:
+            session.close()
+
+        if response.status_code != 200:
+            resp_text = getattr(response, "text", "") or ""
+            print(f"[account-oauth-refresh] fail token={token_ref} status={response.status_code} body={resp_text[:200]}")
+            is_invalid_rt = False
+            if response.status_code == 400:
+                if "invalid_refresh_token" in resp_text:
+                    is_invalid_rt = True
+                else:
+                    try:
+                        err_json = response.json()
+                        if isinstance(err_json, dict):
+                            err_val = str(err_json.get("error") or "")
+                            err_desc = str(err_json.get("error_description") or "")
+                            err_code = str(err_json.get("code") or "")
+                            if any("invalid_refresh_token" in x for x in (err_val, err_desc, err_code)):
+                                is_invalid_rt = True
+                    except Exception:
+                        pass
+
+            if is_invalid_rt:
+                self.update_account(
+                    access_token,
+                    {
+                        "refresh_token": None,
+                        "refresh_token_invalid": True,
+                    },
+                )
+                log_service.add(
+                    LOG_TYPE_ACCOUNT,
+                    "OAuth换新失败: refresh_token失效",
+                    {
+                        "token": token_ref,
+                        "status_code": response.status_code,
+                        "body": resp_text[:200],
+                    },
+                )
+                account = self.get_account(access_token)
+                if account and account.get("password") and account.get("totp_secret"):
+                    print(f"[account-oauth-refresh] token={token_ref} invalid RT, attempting protocol relogin fallback...")
+                    return self.relogin_account_protocol(access_token)
+            else:
+                log_service.add(
+                    LOG_TYPE_ACCOUNT,
+                    f"OAuth换新失败: HTTP {response.status_code}",
+                    {
+                        "token": token_ref,
+                        "status_code": response.status_code,
+                        "body": resp_text[:200],
+                    },
+                )
+            return None
+
+        try:
+            data = response.json()
+        except Exception:
+            data = {}
+
+        if not isinstance(data, dict):
+            print(f"[account-oauth-refresh] fail token={token_ref}: invalid json in 200 response")
+            log_service.add(
+                LOG_TYPE_ACCOUNT,
+                "OAuth换新失败: 响应非合法JSON",
+                {"token": token_ref},
+            )
+            return None
+
+        new_access_token = self._clean_token(data.get("access_token"))
+        if not new_access_token:
+            print(f"[account-oauth-refresh] fail token={token_ref}: missing access_token in response")
+            log_service.add(
+                LOG_TYPE_ACCOUNT,
+                "OAuth换新失败: 响应缺少access_token",
+                {"token": token_ref},
+            )
+            return None
+
+        new_refresh_token = self._clean_token(data.get("refresh_token")) or refresh_token
+
+        with self._lock:
+            index = self._find_account_index(access_token)
+            if index < 0:
+                return None
+            next_account = dict(self._accounts[index])
+            next_account["access_token"] = new_access_token
+            next_account["refresh_token"] = new_refresh_token
+            next_account["status"] = "正常"
+            next_account["disabled"] = False
+            next_account["consecutive_fail"] = 0
+            next_account["refresh_token_invalid"] = False
+            normalized = self._normalize_account(next_account)
+            if normalized is None:
+                return None
+            self._accounts[index] = normalized
+            self._save_accounts()
+            self._refresh_mono.pop(access_token, None)
+            self._busy_tokens.discard(access_token)
+
+        try:
+            remote_info = self.fetch_remote_info(new_access_token)
+            if isinstance(remote_info, dict):
+                updated = self.update_account(new_access_token, remote_info)
+                if updated:
+                    normalized = updated
+        except Exception as exc:
+            print(f"[account-oauth-refresh] fetch_remote_info fail {exc}")
+
+        log_service.add(
+            LOG_TYPE_ACCOUNT,
+            "OAuth自动换新成功",
+            {
+                "old_token": token_ref,
+                "new_token": anonymize_token(new_access_token),
+            },
+        )
+        return self.get_account(new_access_token) or normalized
+
+    def relogin_account_protocol(self, access_token: str) -> dict | None:
+        access_token = self._clean_token(access_token)
+        if not access_token:
+            return None
+
+        account = self.get_account(access_token)
+        if not account:
+            return None
+
+        email = self._clean_token(account.get("email"))
+        password = self._clean_token(account.get("password"))
+        totp_secret = self._clean_token(account.get("totp_secret"))
+        if not email or not password or not totp_secret:
+            return None
+
+        from services.protocol_login import login_with_password_and_totp
+
+        proxy = proxy_settings.get_proxy_url()
+        token_ref = anonymize_token(access_token)
+        print(f"[account-protocol-relogin] start token={token_ref} email={email}")
+
+        try:
+            res = login_with_password_and_totp(
+                email=email,
+                password=password,
+                totp_secret=totp_secret,
+                proxy=proxy,
+            )
+        except Exception as exc:
+            print(f"[account-protocol-relogin] exception token={token_ref}: {exc}")
+            log_service.add(
+                LOG_TYPE_ACCOUNT,
+                "协议重登异常",
+                {"token": token_ref, "email": email, "error": str(exc)},
+            )
+            return None
+
+        if not isinstance(res, dict):
+            return None
+
+        if res.get("is_banned"):
+            print(f"[account-protocol-relogin] token={token_ref} detected ban: {res.get('message')}")
+            self.update_account(
+                access_token,
+                {
+                    "status": "封禁",
+                    "disabled": True,
+                },
+            )
+            log_service.add(
+                LOG_TYPE_ACCOUNT,
+                "协议重登失败: 账号封禁",
+                {
+                    "token": token_ref,
+                    "email": email,
+                    "message": str(res.get("message") or ""),
+                },
+            )
+            return None
+
+        if not res.get("ok"):
+            print(f"[account-protocol-relogin] token={token_ref} fail: {res.get('message')}")
+            log_service.add(
+                LOG_TYPE_ACCOUNT,
+                "协议重登失败",
+                {
+                    "token": token_ref,
+                    "email": email,
+                    "message": str(res.get("message") or ""),
+                },
+            )
+            return None
+
+        tokens = res.get("tokens") if isinstance(res.get("tokens"), dict) else {}
+        new_access_token = self._clean_token(tokens.get("access_token") or res.get("access_token"))
+        new_refresh_token = self._clean_token(tokens.get("refresh_token") or res.get("refresh_token"))
+
+        if not new_access_token:
+            print(f"[account-protocol-relogin] fail token={token_ref}: missing access_token in response")
+            log_service.add(
+                LOG_TYPE_ACCOUNT,
+                "协议重登失败: 响应缺少access_token",
+                {"token": token_ref, "email": email},
+            )
+            return None
+
+        with self._lock:
+            index = self._find_account_index(access_token)
+            if index < 0:
+                return None
+            next_account = dict(self._accounts[index])
+            next_account["access_token"] = new_access_token
+            if new_refresh_token:
+                next_account["refresh_token"] = new_refresh_token
+            next_account["status"] = "正常"
+            next_account["disabled"] = False
+            next_account["consecutive_fail"] = 0
+            next_account["refresh_token_invalid"] = False
+            normalized = self._normalize_account(next_account)
+            if normalized is None:
+                return None
+            self._accounts[index] = normalized
+            self._save_accounts()
+            self._refresh_mono.pop(access_token, None)
+            self._busy_tokens.discard(access_token)
+
+        try:
+            remote_info = self.fetch_remote_info(new_access_token)
+            if isinstance(remote_info, dict):
+                updated = self.update_account(new_access_token, remote_info)
+                if updated:
+                    normalized = updated
+        except Exception as exc:
+            print(f"[account-protocol-relogin] fetch_remote_info fail {exc}")
+
+        log_service.add(
+            LOG_TYPE_ACCOUNT,
+            "协议重登成功",
+            {
+                "old_token": token_ref,
+                "new_token": anonymize_token(new_access_token),
+                "email": email,
+            },
+        )
+        return self.get_account(new_access_token) or normalized
 
     def get_available_access_token(self) -> str:
         attempted_tokens: set[str] = set()
@@ -389,7 +746,36 @@ class AccountService:
                    and (token := self._clean_token(item.get("access_token")))
             ]
 
-    def add_accounts(self, tokens: list[str]) -> dict:
+    def check_and_refresh_expiring_tokens(self, threshold_seconds: int = 172800) -> list[str]:
+        refreshed_tokens: list[str] = []
+        for account in self.list_accounts():
+            if not isinstance(account, dict):
+                continue
+            access_token = self._clean_token(account.get("access_token"))
+            if not access_token:
+                continue
+            rt = account.get("refresh_token")
+            has_rt = bool(self._clean_token(rt) if isinstance(rt, str) else rt) or bool(account.get("has_refresh_token")) or bool(account.get("hasRefreshToken"))
+            if not has_rt:
+                continue
+            exp = self._extract_jwt_exp(access_token)
+            if exp is None:
+                continue
+            remain = exp - time.time()
+            if remain < threshold_seconds:
+                token_ref = anonymize_token(access_token)
+                print(f"[token-keepalive] token={token_ref} remain={remain:.0f}s < threshold={threshold_seconds}s, refreshing...")
+                try:
+                    refreshed = self.refresh_account_oauth(access_token)
+                except Exception as exc:
+                    print(f"[token-keepalive] fail token={token_ref} error={exc}")
+                    refreshed = None
+                if refreshed:
+                    print(f"[token-keepalive] token={token_ref} refreshed successfully")
+                    refreshed_tokens.append(access_token)
+        return refreshed_tokens
+
+    def add_accounts(self, tokens: list[Any]) -> dict:
         cleaned_tokens = self._clean_tokens(tokens)
         if not cleaned_tokens:
             return {"added": 0, "skipped": 0, "items": self.list_accounts()}
@@ -398,7 +784,17 @@ class AccountService:
             indexed = {self._clean_token(item.get("access_token")): dict(item) for item in self._accounts}
             added = 0
             skipped = 0
-            for access_token in cleaned_tokens:
+            seen = set()
+            for raw_item in tokens:
+                if isinstance(raw_item, dict):
+                    access_token = self._clean_token(raw_item.get("access_token"))
+                    extra = dict(raw_item)
+                else:
+                    access_token = self._clean_token(raw_item)
+                    extra = {}
+                if not access_token or access_token in seen:
+                    continue
+                seen.add(access_token)
                 current = indexed.get(access_token)
                 if current is None:
                     added += 1
@@ -408,8 +804,9 @@ class AccountService:
                 account = self._normalize_account(
                     {
                         **current,
+                        **extra,
                         "access_token": access_token,
-                        "type": str(current.get("type") or "Free"),
+                        "type": str(extra.get("type") or current.get("type") or "Free"),
                     }
                 )
                 if account is not None:
@@ -535,30 +932,24 @@ class AccountService:
         session = Session(**proxy_settings.build_session_kwargs(impersonate=impersonate, verify=True))
         session.headers.update(headers)
         try:
-            with ThreadPoolExecutor(max_workers=2) as executor:
-                me_future = executor.submit(
-                    session.get,
-                    "https://chatgpt.com/backend-api/me",
-                    headers={
-                        "x-openai-target-path": "/backend-api/me",
-                        "x-openai-target-route": "/backend-api/me",
-                    },
-                    timeout=20,
-                )
-                init_future = executor.submit(
-                    session.post,
-                    "https://chatgpt.com/backend-api/conversation/init",
-                    json={
-                        "gizmo_id": None,
-                        "requested_default_model": None,
-                        "conversation_id": None,
-                        "timezone_offset_min": -480,
-                    },
-                    timeout=20,
-                )
-
-                me_response = me_future.result()
-                init_response = init_future.result()
+            me_response = session.get(
+                "https://chatgpt.com/backend-api/me",
+                headers={
+                    "x-openai-target-path": "/backend-api/me",
+                    "x-openai-target-route": "/backend-api/me",
+                },
+                timeout=20,
+            )
+            init_response = session.post(
+                "https://chatgpt.com/backend-api/conversation/init",
+                json={
+                    "gizmo_id": None,
+                    "requested_default_model": None,
+                    "conversation_id": None,
+                    "timezone_offset_min": -480,
+                },
+                timeout=20,
+            )
 
             if me_response.status_code != 200:
                 raise RuntimeError(f"/backend-api/me failed: HTTP {me_response.status_code}")
@@ -618,7 +1009,32 @@ class AccountService:
                 except Exception as exc:
                     message = str(exc)
                     print(f"[account-refresh] fail {anonymize_token(access_token)} {message}")
-                    if "/backend-api/me failed: HTTP 401" in message:
+                    is_401 = "HTTP 401" in message or " 401" in message or getattr(exc, "status_code", None) == 401
+                    if is_401:
+                        account = self.get_account(access_token)
+                        if account and self._clean_token(account.get("refresh_token")):
+                            print(f"[account-refresh] token={anonymize_token(access_token)} got 401, attempting oauth self-healing...")
+                            try:
+                                healed = self.refresh_account_oauth(access_token)
+                            except Exception as heal_exc:
+                                print(f"[account-refresh] oauth self-healing error: {heal_exc}")
+                                healed = None
+                            if healed:
+                                print(f"[account-refresh] token={anonymize_token(access_token)} self-healed successfully")
+                                refreshed += 1
+                                continue
+                        account = self.get_account(access_token)
+                        if account and account.get("password") and account.get("totp_secret"):
+                            print(f"[account-refresh] token={anonymize_token(access_token)} attempting protocol relogin self-healing...")
+                            try:
+                                healed = self.relogin_account_protocol(access_token)
+                            except Exception as heal_exc:
+                                print(f"[account-refresh] protocol self-healing error: {heal_exc}")
+                                healed = None
+                            if healed:
+                                print(f"[account-refresh] token={anonymize_token(access_token)} self-healed via protocol successfully")
+                                refreshed += 1
+                                continue
                         if config.auto_remove_invalid_accounts and self.remove_token(access_token):
                             log_service.add(LOG_TYPE_ACCOUNT, "自动移除异常账号", {"source": "refresh_accounts", "token": anonymize_token(access_token)})
                         else:

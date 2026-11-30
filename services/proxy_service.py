@@ -8,6 +8,7 @@ from urllib.parse import urlparse
 from curl_cffi.requests import Session
 
 from services.config import config
+from services.fingerprint import available_impersonate
 
 
 class ProxySettingsStore:
@@ -33,12 +34,14 @@ def test_proxy(url: str, *, timeout: float = 15.0) -> dict:
         return {"ok": False, "status": 0, "latency_ms": 0, "error": "proxy url is required"}
     if not _is_valid_proxy_url(candidate):
         return {"ok": False, "status": 0, "latency_ms": 0, "error": "invalid proxy url"}
-    session = Session(impersonate="edge101", verify=True, proxy=candidate)
+    # 原来这里 impersonate 是 chrome120，还硬塞了一个假 UA
+    # "Mozilla/5.0 (chatgpt2api proxy test)" —— 这种 UA 对 CF 来说是必然拦截项。
+    # 现在指纹与 UA 都交给 profile，测出来的连通性才代表真实生图请求的情况。
+    session = Session(impersonate=available_impersonate(), verify=True, proxy=candidate)
     started = time.perf_counter()
     try:
         response = session.get(
             "https://chatgpt.com/api/auth/csrf",
-            headers={"user-agent": "Mozilla/5.0 (chatgpt2api proxy test)"},
             timeout=timeout,
         )
         latency_ms = int((time.perf_counter() - started) * 1000)

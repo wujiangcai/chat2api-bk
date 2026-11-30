@@ -14,6 +14,7 @@ from services.config import config
 from services.image_asset_service import image_asset_service
 from services.image_job_queue import ImageJobCoordinator, create_image_job_coordinator_from_env
 from services.storage.base import StorageBackend
+from utils.friendly_error import error_code, friendly_error, is_cloudflare_block
 
 ImageJobStatus = Literal["queued", "running", "succeeded", "failed", "cancelled"]
 
@@ -100,6 +101,11 @@ class ImageJobService:
         self.job_input_dir = Path(job_input_dir) if job_input_dir is not None else None
         self.default_max_attempts = max(1, int(default_max_attempts or os.getenv("IMAGE_JOB_MAX_ATTEMPTS", "1") or "1"))
         self.retry_delay_seconds = max(0, int(retry_delay_seconds if retry_delay_seconds is not None else os.getenv("IMAGE_JOB_RETRY_DELAY_SECONDS", "5") or "5"))
+        # CF 拦截时**额外**多给的重试次数（在 max_attempts 之上叠加）。
+        # 之所以额外给：CF 是按出口 IP 判定的，CLEAN 池每次新连接都会轮换 IP，
+        # 所以每多试一次就是换一个 IP，命中可用节点的概率按 (1-p^n) 收敛，
+        # 而且不消耗 ChatGPT 账号配额 —— 代价只有时间。
+        self.cf_extra_attempts = max(0, int(os.getenv("IMAGE_JOB_CF_EXTRA_ATTEMPTS", "4") or "4"))
         self.stale_running_seconds = max(30, int(stale_running_seconds if stale_running_seconds is not None else os.getenv("IMAGE_JOB_STALE_RUNNING_SECONDS", "900") or "900"))
         self._lock = Lock()
         self._changed = Condition(self._lock)
@@ -448,8 +454,13 @@ class ImageJobService:
             payload["result"] = {"images": ImageJobService._task_images(job)}
         elif status == "failed":
             error = job.get("error") if isinstance(job.get("error"), dict) else {}
+            raw = str((error or {}).get("message") or "")
+            # 对外只给脱敏后的中文提示：raw 里可能是 Cloudflare 拦截页的一整段
+            # HTML，原样返回会让前端把源码渲染给用户看。
+            # 原始错误仍留在 job["error"] 里，排查时可从服务端日志/DB 取到。
             payload["error"] = {
-                "message": str((error or {}).get("message") or "image-generation task failed")
+                "code": error_code(raw),
+                "message": friendly_error(raw) if raw else "image-generation task failed",
             }
         return payload
 
@@ -458,9 +469,10 @@ class ImageJobService:
         images: list[dict[str, object]] = []
         seen: set[tuple[str, str]] = set()
 
-        def add(*, url: object = None, b64: object = None) -> None:
+        def add(*, url: object = None, original_url: object = None, b64: object = None) -> None:
             item: dict[str, object] = {}
             url_text = _clean(url)
+            orig_text = _clean(original_url)
             b64_text = _clean(b64)
             if url_text:
                 item["url"] = url_text
@@ -468,18 +480,26 @@ class ImageJobService:
                 # Keep b64 only when no public URL exists. Polling a 3MB JSON
                 # through Cloudflare is slower than downloading the PNG.
                 item["b64_json"] = b64_text
+            if orig_text:
+                item["original_url"] = orig_text
             key = (url_text, b64_text if "b64_json" in item else "")
             if item and key not in seen:
                 seen.add(key)
                 images.append(item)
 
-        for asset in job.get("assets") or []:
-            if isinstance(asset, dict):
-                add(url=asset.get("url"))
-        result = job.get("result") if isinstance(job.get("result"), dict) else {}
-        for item in (result or {}).get("data") or []:
-            if isinstance(item, dict):
-                add(url=item.get("url"), b64=item.get("b64_json"))
+        assets = [
+            asset
+            for asset in (job.get("assets") or [])
+            if isinstance(asset, dict) and _clean(asset.get("url"))
+        ]
+        if assets:
+            for asset in assets:
+                add(url=asset.get("url"), original_url=asset.get("original_url"))
+        else:
+            result = job.get("result") if isinstance(job.get("result"), dict) else {}
+            for item in (result or {}).get("data") or []:
+                if isinstance(item, dict):
+                    add(url=item.get("url"), original_url=item.get("original_url"), b64=item.get("b64_json"))
         return images
 
     def list_jobs(
@@ -596,6 +616,30 @@ class ImageJobService:
                 return self._public_job(next_job)
         return None
 
+    def delete_job(self, job_id: str, identity: dict[str, object] | None = None) -> bool:
+        normalized_id = _clean(job_id)
+        if not normalized_id:
+            return False
+        with self._lock:
+            for index, job in enumerate(self._jobs):
+                if job.get("id") != normalized_id:
+                    continue
+                if identity is not None and not self._can_access(identity, job):
+                    return False
+                removed = self._jobs.pop(index)
+                if removed.get("status") == "queued":
+                    self._refund_reserved_quota(
+                        removed,
+                        int(removed.get("reserved_quota") or 0),
+                        "deleted",
+                    )
+                self._save_jobs()
+                if self.coordinator is not None:
+                    self.coordinator.complete(normalized_id)
+                self._cleanup_job_inputs(normalized_id)
+                return True
+        return False
+
     def run_next(self, chatgpt_service: Any, base_url: str = "") -> dict[str, object] | None:
         claimed_job_id: str | None = None
         with self._lock:
@@ -691,7 +735,7 @@ class ImageJobService:
                     self.coordinator.complete(str(next_job.get("id") or claimed_job_id or ""))
                     if next_job.get("status") == "queued":
                         self.coordinator.requeue(str(next_job.get("id") or ""))
-                if next_job.get("status") in TERMINAL_STATUSES:
+                if next_job.get("status") == "cancelled":
                     self._cleanup_job_inputs(str(next_job.get("id") or claimed_job_id or ""))
                 return self._public_job(next_job)
 
@@ -776,10 +820,28 @@ class ImageJobService:
     def _handle_job_failure(self, job: dict[str, object], exc: Exception, *, failure_reason: str) -> None:
         attempts = int(job.get("attempts") or 0)
         max_attempts = max(1, int(job.get("max_attempts") or self.default_max_attempts))
-        error = {"message": str(exc), "type": exc.__class__.__name__, "attempt": attempts, "max_attempts": max_attempts}
+        message = str(exc)
+        error_base = {
+            "message": message,
+            "type": exc.__class__.__name__,
+            "attempt": attempts,
+            "max_attempts": max_attempts,
+        }
+        # Cloudflare 是按**出口 IP** 拦截的，不是账号坏了：换一次 IP 重试往往就过。
+        # 这类失败不消耗 ChatGPT 配额，所以单独放宽上限；其它错误仍按原上限，
+        # 免得无限重试掩盖真正的故障（参数错、配额空、鉴权失败……）。
+        #
+        # IMAGE_JOB_MAX_ATTEMPTS 历史上默认为 1，意味着异步生图**从不重试** ——
+        # 一次 CF 403 就直接判死，用户白等几分钟。这是失败率居高不下的主因之一。
+        if is_cloudflare_block(message):
+            cap = max_attempts + self.cf_extra_attempts
+            error = {**error_base, "max_attempts": cap, "cloudflare_block": True}
+        else:
+            cap = max_attempts
+            error = error_base
         now_dt = _now()
         now = now_dt.isoformat()
-        if attempts < max_attempts:
+        if attempts < cap:
             next_run_after = (now_dt + timedelta(seconds=self.retry_delay_seconds)).isoformat()
             job.update({
                 "status": "queued",

@@ -1,12 +1,26 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from pathlib import Path
 from threading import Event
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
+
+
+class CachedStaticFiles(StaticFiles):
+    async def get_response(self, path: str, scope):
+        response = await super().get_response(path, scope)
+        if response.status_code == 200:
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+            query_raw = scope.get("query_string", b"")
+            query_string = str(query_raw, "latin-1") if isinstance(query_raw, (bytes, bytearray)) else str(query_raw or "")
+            if "download=1" in query_string or "download=true" in query_string:
+                filename = Path(path).name or "image.png"
+                response.headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+        return response
 
 from api import accounts, ai, assets, billing, jobs, system, tickets
 from api.support import require_identity, resolve_web_asset, start_limited_account_watcher
@@ -158,9 +172,9 @@ def create_app() -> FastAPI:
     app.include_router(accounts.create_router())
     app.include_router(system.create_router(app_version))
     if config.assets_dir.exists():
-        app.mount("/assets", StaticFiles(directory=str(config.assets_dir)), name="assets")
+        app.mount("/assets", CachedStaticFiles(directory=str(config.assets_dir)), name="assets")
     if config.images_dir.exists():
-        app.mount("/images", StaticFiles(directory=str(config.images_dir)), name="images")
+        app.mount("/images", CachedStaticFiles(directory=str(config.images_dir)), name="images")
 
     @app.get("/{full_path:path}", include_in_schema=False)
     async def serve_web(full_path: str):

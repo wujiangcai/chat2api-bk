@@ -15,7 +15,10 @@ export type StoredReferenceImage = {
 export type StoredImage = {
   id: string;
   status?: "loading" | "success" | "error" | "paused";
+  url?: string;
+  original_url?: string;
   b64_json?: string;
+  taskId?: string;
   error?: string;
 };
 
@@ -67,7 +70,7 @@ function normalizeStoredImage(image: StoredImage): StoredImage {
   }
   return {
     ...image,
-    status: image.b64_json ? "success" : "loading",
+    status: image.url || image.b64_json ? "success" : "loading",
   };
 }
 
@@ -205,8 +208,25 @@ export async function listImageConversations(): Promise<ImageConversation[]> {
 
 export async function saveImageConversations(conversations: ImageConversation[]): Promise<void> {
   await queueImageConversationWrite(async () => {
-    const normalizedItems = sortImageConversations(conversations.map(normalizeConversation));
-    await imageConversationStorage.setItem(IMAGE_CONVERSATIONS_KEY, normalizedItems);
+    try {
+      const normalizedItems = sortImageConversations(conversations.map(normalizeConversation));
+      await imageConversationStorage.setItem(IMAGE_CONVERSATIONS_KEY, normalizedItems);
+    } catch (error) {
+      console.warn("saveImageConversations storage error (quota exceeded?):", error);
+      try {
+        // Fallback: prune old heavy reference images to keep recent records safe
+        const pruned = conversations.map((conv) => ({
+          ...conv,
+          turns: conv.turns.map((turn) => ({
+            ...turn,
+            referenceImages: turn.referenceImages.slice(-1),
+          })),
+        }));
+        await imageConversationStorage.setItem(IMAGE_CONVERSATIONS_KEY, sortImageConversations(pruned.map(normalizeConversation)));
+      } catch (fallbackError) {
+        console.warn("saveImageConversations fallback also failed:", fallbackError);
+      }
+    }
   });
 }
 

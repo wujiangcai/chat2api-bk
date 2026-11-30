@@ -1,3 +1,4 @@
+import webConfig from "@/constants/common-env";
 import { httpRequest } from "@/lib/request";
 
 export type AccountType = "Free" | "Plus" | "ProLite" | "Pro" | "Team";
@@ -1073,52 +1074,146 @@ export async function batchUpdateAccounts(
   });
 }
 
+export function getApiBaseUrl(): string {
+  return String(webConfig.apiUrl || "").replace(/\/$/, "");
+}
+
+export function resolveImageUrl(url: string): string {
+  if (!url) return "";
+  if (url.startsWith("/")) {
+    const baseUrl = getApiBaseUrl();
+    if (baseUrl) {
+      return `${baseUrl}${url}`;
+    }
+    return url;
+  }
+  try {
+    const parsed = new URL(url);
+    if (typeof window !== "undefined" && window.location) {
+      if (parsed.pathname.startsWith("/assets/") || parsed.pathname.startsWith("/images/")) {
+        return `${parsed.pathname}${parsed.search}`;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return url;
+}
+
 type ImageTask = {
   task_id?: string;
   status?: string;
-  result?: { images?: Array<{ url?: string; b64_json?: string }> };
+  result?: { images?: Array<{ url?: string; original_url?: string; b64_json?: string; revised_prompt?: string }> };
   error?: { message?: string };
-  data?: Array<{ b64_json?: string; url?: string; revised_prompt?: string }>;
+  data?: Array<{ b64_json?: string; url?: string; original_url?: string; revised_prompt?: string }>;
   created?: number;
 };
 
-type LegacyImageResult = { created: number; data: Array<{ b64_json: string; revised_prompt?: string }> };
+export type LegacyImageResult = {
+  created: number;
+  data: Array<{ b64_json?: string; url?: string; original_url?: string; revised_prompt?: string }>;
+  task_id?: string;
+};
 
 async function bytesToBase64(bytes: ArrayBuffer): Promise<string> {
-  const binary = Array.from(new Uint8Array(bytes), (value) => String.fromCharCode(value)).join("");
+  if (typeof Blob !== "undefined" && typeof FileReader !== "undefined") {
+    return new Promise<string>((resolve, reject) => {
+      const blob = new Blob([bytes]);
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        const result = reader.result;
+        if (typeof result === "string") {
+          const commaIndex = result.indexOf(",");
+          resolve(commaIndex >= 0 ? result.slice(commaIndex + 1) : result);
+        } else {
+          reject(new Error("Failed to convert bytes to base64 via FileReader"));
+        }
+      };
+      reader.onerror = () => reject(reader.error || new Error("FileReader error"));
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  if (typeof Buffer !== "undefined") {
+    return Buffer.from(bytes).toString("base64");
+  }
+
+  const uint8Array = new Uint8Array(bytes);
+  const CHUNK_SIZE = 0x8000;
+  let binary = "";
+  for (let i = 0; i < uint8Array.length; i += CHUNK_SIZE) {
+    const chunk = uint8Array.subarray(i, i + CHUNK_SIZE);
+    binary += String.fromCharCode.apply(null, chunk as unknown as number[]);
+  }
   return btoa(binary);
 }
 
-async function imageTaskToLegacyResult(task: ImageTask): Promise<LegacyImageResult> {
+export async function downloadImageAsBase64(url: string, signal?: AbortSignal): Promise<string> {
+  const fullUrl = resolveImageUrl(url);
+  const response = await fetch(fullUrl, { signal });
+  if (!response.ok) {
+    throw new Error(`failed to download generated image (${response.status})`);
+  }
+  return bytesToBase64(await response.arrayBuffer());
+}
+
+export async function imageTaskToLegacyResult(task: ImageTask): Promise<LegacyImageResult> {
   const images = task.result?.images || [];
   const data: LegacyImageResult["data"] = [];
   for (const item of images) {
-    if (item.b64_json) {
-      data.push({ b64_json: item.b64_json });
-      continue;
+    const originalUrl = item.original_url ? resolveImageUrl(item.original_url) : undefined;
+    if (item.url) {
+      data.push({
+        url: resolveImageUrl(item.url),
+        original_url: originalUrl,
+        b64_json: item.b64_json,
+        revised_prompt: item.revised_prompt,
+      });
+    } else if (item.b64_json) {
+      data.push({
+        original_url: originalUrl,
+        b64_json: item.b64_json,
+        revised_prompt: item.revised_prompt,
+      });
     }
-    if (!item.url) {
-      continue;
-    }
-    const response = await fetch(item.url);
-    if (!response.ok) {
-      throw new Error(`failed to download generated image (${response.status})`);
-    }
-    data.push({ b64_json: await bytesToBase64(await response.arrayBuffer()) });
   }
   if (!data.length) {
     throw new Error("image task completed without image payloads");
   }
-  return { created: Math.floor(Date.now() / 1000), data };
+  return { created: Math.floor(Date.now() / 1000), data, task_id: task.task_id };
 }
 
-async function waitForImageTask(taskId: string, signal?: AbortSignal): Promise<ImageTask> {
+export async function waitForImageTask(taskId: string, signal?: AbortSignal): Promise<ImageTask> {
   const deadline = Date.now() + 6 * 60 * 1000;
+  const maxTransientErrors = 12;
+  let consecutiveTransientErrors = 0;
+
   while (Date.now() < deadline) {
     if (signal?.aborted) {
       throw new DOMException("Aborted", "AbortError");
     }
-    const task = await httpRequest<ImageTask>(`/v1/tasks/${taskId}`, { signal });
+
+    let task: ImageTask;
+    try {
+      task = await httpRequest<ImageTask>(`/v1/tasks/${taskId}`, { signal });
+      consecutiveTransientErrors = 0;
+    } catch (err: unknown) {
+      if (
+        signal?.aborted ||
+        (err instanceof DOMException && err.name === "AbortError") ||
+        (err instanceof Error && (err.name === "AbortError" || err.name === "CanceledError"))
+      ) {
+        throw err;
+      }
+      consecutiveTransientErrors += 1;
+      if (consecutiveTransientErrors > maxTransientErrors) {
+        throw err;
+      }
+      console.warn(`Transient error polling image task ${taskId} (${consecutiveTransientErrors}/${maxTransientErrors}):`, err);
+      await new Promise((resolve) => setTimeout(resolve, 2500));
+      continue;
+    }
+
     if (task.status === "completed") {
       return task;
     }
@@ -1130,15 +1225,37 @@ async function waitForImageTask(taskId: string, signal?: AbortSignal): Promise<I
   throw new Error("image task timed out");
 }
 
+export async function fetchImageTask(taskId: string, signal?: AbortSignal): Promise<ImageTask> {
+  return httpRequest<ImageTask>(`/v1/tasks/${taskId}`, { signal });
+}
+
 async function resolveImageResponse(payload: ImageTask, signal?: AbortSignal): Promise<LegacyImageResult> {
   if (Array.isArray(payload.data) && payload.data.some((item) => item.b64_json || item.url)) {
-    return {
-      created: payload.created || Math.floor(Date.now() / 1000),
-      data: payload.data.map((item) => ({
-        b64_json: item.b64_json || "",
-        revised_prompt: item.revised_prompt,
-      })),
-    };
+    const data: LegacyImageResult["data"] = [];
+    for (const item of payload.data) {
+      const originalUrl = item.original_url ? resolveImageUrl(item.original_url) : undefined;
+      if (item.url) {
+        data.push({
+          url: resolveImageUrl(item.url),
+          original_url: originalUrl,
+          b64_json: item.b64_json,
+          revised_prompt: item.revised_prompt,
+        });
+      } else if (item.b64_json) {
+        data.push({
+          original_url: originalUrl,
+          b64_json: item.b64_json,
+          revised_prompt: item.revised_prompt,
+        });
+      }
+    }
+    if (data.length > 0) {
+      return {
+        created: payload.created || Math.floor(Date.now() / 1000),
+        data,
+        task_id: payload.task_id,
+      };
+    }
   }
   const taskId = payload.task_id;
   if (!taskId) {
@@ -1147,7 +1264,12 @@ async function resolveImageResponse(payload: ImageTask, signal?: AbortSignal): P
   return imageTaskToLegacyResult(await waitForImageTask(taskId, signal));
 }
 
-export async function generateImage(prompt: string, model?: ImageModel, size?: string, signal?: AbortSignal) {
+export async function submitImageGeneration(
+  prompt: string,
+  model?: ImageModel,
+  size?: string,
+  signal?: AbortSignal,
+): Promise<{ taskId: string; payload: ImageTask }> {
   const payload = await httpRequest<ImageTask>(
     "/v1/images/generations",
     {
@@ -1163,16 +1285,25 @@ export async function generateImage(prompt: string, model?: ImageModel, size?: s
       signal,
     },
   );
-  return resolveImageResponse(payload, signal);
+  const taskId = payload.task_id;
+  if (!taskId) {
+    throw new Error("image generation did not return a task_id");
+  }
+  return { taskId, payload };
 }
 
-export async function editImage(
+export async function generateImage(prompt: string, model?: ImageModel, size?: string, signal?: AbortSignal) {
+  const submission = await submitImageGeneration(prompt, model, size, signal);
+  return resolveImageResponse(submission.payload, signal);
+}
+
+export async function submitImageEdit(
   files: File | File[],
   prompt: string,
   model?: ImageModel,
   size?: string,
   signal?: AbortSignal,
-) {
+): Promise<{ taskId: string; payload: ImageTask }> {
   const formData = new FormData();
   const uploadFiles = Array.isArray(files) ? files : [files];
 
@@ -1197,7 +1328,22 @@ export async function editImage(
       signal,
     },
   );
-  return resolveImageResponse(payload, signal);
+  const taskId = payload.task_id;
+  if (!taskId) {
+    throw new Error("image generation did not return a task_id");
+  }
+  return { taskId, payload };
+}
+
+export async function editImage(
+  files: File | File[],
+  prompt: string,
+  model?: ImageModel,
+  size?: string,
+  signal?: AbortSignal,
+) {
+  const submission = await submitImageEdit(files, prompt, model, size, signal);
+  return resolveImageResponse(submission.payload, signal);
 }
 
 export async function fetchSettingsConfig() {
@@ -1745,17 +1891,6 @@ export type ProxyTestResult = {
   latency_ms: number;
   error: string | null;
 };
-
-export async function fetchProxy() {
-  return httpRequest<{ proxy: ProxySettings }>("/api/proxy");
-}
-
-export async function updateProxy(updates: { enabled?: boolean; url?: string }) {
-  return httpRequest<{ proxy: ProxySettings }>("/api/proxy", {
-    method: "POST",
-    body: updates,
-  });
-}
 
 export async function testProxy(url?: string) {
   return httpRequest<{ result: ProxyTestResult }>("/api/proxy/test", {

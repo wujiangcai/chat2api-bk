@@ -1,0 +1,32 @@
+{
+  "_comment": "mihomo 多订阅节点池配置。加订阅：改 subscriptions 数组后执行 `python scripts/mihomo_pool.py apply`，或直接用 `mihomo_pool.py add <名称> <URL>`。",
+  "settings": {
+    "mixed_port": 7897,
+    "allow_lan": true,
+    "controller": "0.0.0.0:9090",
+    "secret": "zAIMBOws80scuOmbjArpT-MSgVAoGPitrs3wc5fDQcI",
+    "log_level": "info",
+    "external_ui": "ui",
+    "slot": {
+      "enabled": false,
+      "count": 20,
+      "port_base": 7901,
+      "_comment": "为每个槽位开一路独立入站端口并把并发请求分散到不同出口 IP。需要 app 支持按槽位取代理时再开。"
+    },
+    "external_ui_url": "https://github.com/MetaCubeX/metacubexd/archive/refs/heads/gh-pages.zip"
+  },
+  "subscriptions": [
+    {
+      "name": "baokemeng",
+      "label": "宝可梦",
+      "url": "https://link123.52pokemon66.cc/api/v1/client/subscribe?token=decd8aREPLACE_ME",
+      "enabled": true
+    },
+    {
+      "name": "yiyuan",
+      "label": "一元机场",
+      "url": "https://www.xn--fiqs8s9rjgsr.com/search?token=REPLACE_ME",
+      "enabled": false
+    }
+  ]
+}

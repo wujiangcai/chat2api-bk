@@ -68,12 +68,12 @@ export function TopNav() {
   const quotaLabel = session.role === "user" && session.quotaBalance != null ? `额度 ${session.quotaBalance}` : "";
 
   return (
-    <header className="border-b border-stone-100/50">
-      <div className="flex h-12 items-center justify-between px-3 sm:px-6">
-        <div className="flex items-center gap-2 sm:gap-3">
+    <header className="border-b border-stone-200/60 bg-white/30 backdrop-blur-xs">
+      <div className="flex h-11 items-center justify-between px-2 sm:h-12 sm:px-6">
+        <div className="flex items-center gap-1.5 sm:gap-3">
           <Link
             href="/image"
-            className="py-1 text-[14px] font-bold tracking-tight text-stone-950 transition hover:text-stone-700 sm:text-[15px]"
+            className="py-1 text-[13px] font-bold tracking-tight text-stone-950 transition hover:text-stone-700 sm:text-[15px]"
           >
             chatgpt2api
           </Link>
@@ -81,14 +81,14 @@ export function TopNav() {
             href="https://github.com/basketikun/chatgpt2api"
             target="_blank"
             rel="noreferrer"
-            className="inline-flex items-center gap-1.5 py-1 text-sm text-stone-400 transition hover:text-stone-700"
+            className="hidden items-center gap-1.5 py-1 text-sm text-stone-400 transition hover:text-stone-700 sm:inline-flex"
             aria-label="GitHub repository"
           >
             <Github className="size-4" />
             <span className="hidden md:inline">GitHub</span>
           </a>
         </div>
-        <div className="hide-scrollbar flex flex-1 justify-center gap-2 overflow-x-auto px-1 sm:gap-8">
+        <div className="hide-scrollbar flex flex-1 justify-center gap-1.5 overflow-x-auto px-1 sm:gap-8">
           {navItems.map((item) => {
             const active = pathname === item.href;
             return (
@@ -96,7 +96,7 @@ export function TopNav() {
                 key={item.href}
                 href={item.href}
                 className={cn(
-                  "relative whitespace-nowrap py-1 text-[13px] font-medium transition sm:text-[15px]",
+                  "relative whitespace-nowrap px-2 py-1 text-xs font-medium transition sm:px-0 sm:text-[15px]",
                   active ? "font-semibold text-stone-950" : "text-stone-500 hover:text-stone-900",
                 )}
               >
@@ -106,7 +106,7 @@ export function TopNav() {
             );
           })}
         </div>
-        <div className="flex items-center justify-end gap-2 sm:gap-3">
+        <div className="flex items-center justify-end gap-1.5 sm:gap-3">
           {identityLabel ? (
             <span
               className="hidden max-w-40 truncate rounded-md bg-stone-100 px-2 py-1 text-[10px] font-medium text-stone-500 md:inline-block sm:text-[11px]"
@@ -116,7 +116,7 @@ export function TopNav() {
             </span>
           ) : null}
           {quotaLabel ? (
-            <span className="hidden rounded-md bg-stone-100 px-2 py-1 text-[10px] font-medium text-stone-500 sm:inline-block sm:text-[11px]">
+            <span className="rounded-md bg-stone-100/90 px-1.5 py-0.5 text-[10px] font-medium text-stone-600 sm:px-2 sm:py-1 sm:text-[11px]">
               {quotaLabel}
             </span>
           ) : null}
@@ -128,7 +128,7 @@ export function TopNav() {
           </span>
           <button
             type="button"
-            className="py-1 text-xs text-stone-400 transition hover:text-stone-700 sm:text-sm"
+            className="px-1 py-1 text-xs text-stone-400 transition hover:text-stone-700 sm:text-sm"
             onClick={() => void handleLogout()}
           >
             退出

@@ -18,6 +18,7 @@ from PIL import Image
 from services.account_service import account_service
 from services.anthropic_protocol import message_response, stream_events
 from services.config import config
+from services.fingerprint import resolve
 from services.proxy_service import proxy_settings
 from utils.helper import build_chat_image_markdown_content, ensure_ok, new_uuid, parse_sse_lines
 from utils.log import logger
@@ -40,6 +41,38 @@ DEFAULT_CLIENT_BUILD_NUMBER = "5955942"
 DEFAULT_POW_SCRIPT = "https://chatgpt.com/backend-api/sentinel/sdk.js"
 CODEX_IMAGE_MODEL = "codex-gpt-image-2"
 CODEX_RESPONSE_MODEL = "gpt-5.4"
+
+
+class ContentPolicyViolationError(RuntimeError):
+    """OpenAI 内容安全/版权/合规策略拒绝异常。"""
+    pass
+
+
+CONTENT_POLICY_PHRASES = (
+    "内容政策",
+    "防护限制",
+    "第三方内容",
+    "安全政策",
+    "使用政策",
+    "违反了",
+    "抱歉，生成的图片可能违反",
+    "skipped_mainline",
+    "content policy",
+    "safety policy",
+    "usage policy",
+    "unable to generate",
+    "against our policies",
+    "cannot fulfill this request",
+    "cannot generate an image",
+    "not allowed to create",
+)
+
+
+def is_content_policy_violation(text: str) -> bool:
+    if not text:
+        return False
+    lowered = str(text).lower()
+    return any(phrase.lower() in lowered for phrase in CONTENT_POLICY_PHRASES)
 
 
 class OpenAIBackendAPI:
@@ -74,7 +107,18 @@ class OpenAIBackendAPI:
             impersonate=self.fp["impersonate"],
             verify=True,
         ))
+        # 只放业务头，**不放任何浏览器指纹头**。
+        #
+        # 以前这里手动写死了 Sec-Ch-Ua / Sec-Ch-Ua-Arch / Sec-Ch-Ua-Full-Version
+        # 等一堆客户端提示头，值是 "Microsoft Edge 143 / Windows"，而 TLS 指纹
+        # 是 chrome120（且平台是 macOS）—— Cloudflare 交叉校验时这是一个「一眼假」
+        # 的组合，实测通过率只有 17%。
+        #
+        # 现在这些头全部交给 curl_cffi 的 impersonate profile 注入，它与 TLS 握手
+        # 天然同源，不可能矛盾。我们需要控制的只有 OAI-* 这类业务头。
+        # 详见 services/fingerprint.py。
         self.session.headers.update({
+            # UA 由 profile_ua() 派生自 impersonate，保证与 TLS 指纹同版本。
             "User-Agent": self.user_agent,
             "Origin": self.base_url,
             "Referer": self.base_url + "/",
@@ -82,15 +126,6 @@ class OpenAIBackendAPI:
             "Cache-Control": "no-cache",
             "Pragma": "no-cache",
             "Priority": "u=1, i",
-            "Sec-Ch-Ua": self.fp["sec-ch-ua"],
-            "Sec-Ch-Ua-Arch": '"x86"',
-            "Sec-Ch-Ua-Bitness": '"64"',
-            "Sec-Ch-Ua-Full-Version": '"143.0.3650.96"',
-            "Sec-Ch-Ua-Full-Version-List": '"Microsoft Edge";v="143.0.3650.96", "Chromium";v="143.0.7499.147", "Not A(Brand";v="24.0.0.0"',
-            "Sec-Ch-Ua-Mobile": self.fp["sec-ch-ua-mobile"],
-            "Sec-Ch-Ua-Model": '""',
-            "Sec-Ch-Ua-Platform": self.fp["sec-ch-ua-platform"],
-            "Sec-Ch-Ua-Platform-Version": '"19.0.0"',
             "Sec-Fetch-Dest": "empty",
             "Sec-Fetch-Mode": "cors",
             "Sec-Fetch-Site": "same-origin",
@@ -102,6 +137,44 @@ class OpenAIBackendAPI:
         })
         if self.access_token:
             self.session.headers["Authorization"] = f"Bearer {self.access_token}"
+        self._cdn_session: Optional[requests.Session] = None
+        # 抓首页（HTML 文档导航）专用会话：只允许浏览器标准头。
+        # 若复用 self.session，会把 OAI-* 一并发出，Cloudflare 判定为机器人并返回
+        # 403 托管挑战，_bootstrap() 直接抛 "bootstrap failed: status=403"。
+        #
+        # UA / sec-ch-ua 这里不手动设（前者取 self.user_agent，已由 profile_ua()
+        # 派生自 impersonate；后者由 curl_cffi profile 注入），三者同源。
+        self._page_session: requests.Session = requests.Session(
+            **proxy_settings.build_session_kwargs(
+                impersonate=self.fp["impersonate"],
+                verify=True,
+            )
+        )
+        self._page_session.headers.update({
+            "User-Agent": self.user_agent,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+            "Sec-Fetch-Dest": "document",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Site": "none",
+            "Sec-Fetch-User": "?1",
+            "Upgrade-Insecure-Requests": "1",
+        })
+
+    def _asset_session(self) -> requests.Session:
+        """Azure blob / CDN 不能走 ChatGPT HTTP 代理。
+
+        curl_cffi impersonate + HTTP CONNECT 到 blob.core.windows.net 会报
+        curl (35) OPENSSL_internal:invalid library，图生图参考图上传会整批失败。
+        """
+        if self._cdn_session is None:
+            self._cdn_session = requests.Session(verify=True)
+        return self._cdn_session
+
+    def _fetch_asset(self, url: str, **kwargs):
+        if url.startswith(self.base_url):
+            return self.session.get(url, **kwargs)
+        return self._asset_session().get(url, **kwargs)
 
     def _build_fp(self) -> Dict[str, str]:
         account = account_service.get_account(self.access_token) if self.access_token else {}
@@ -120,17 +193,18 @@ class OpenAIBackendAPI:
             value = str(account.get(key) or "").strip()
             if value:
                 fp[key] = value
-        fp.setdefault(
-            "user-agent",
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-            "(KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0",
-        )
-        fp.setdefault("impersonate", "chrome124")
+        # 顺序很重要：先定 impersonate，再由它派生 UA。
+        #
+        # 反过来的话会出现「TLS 指纹是 chrome120（macOS），UA 却写着 Chrome 143 /
+        # Windows / Edge」这种自相矛盾的组合，实测 CF 通过率仅 17%（chrome150 是 75%）。
+        # resolve() 会顺带校验当前 curl_cffi 是否支持该档位并在必要时降级，
+        # 避免 ImpersonateError 让所有请求 100% 失败。
+        fp["impersonate"], _ua = resolve(fp.get("impersonate"))
+        # UA 跟随最终选定的 impersonate：同版本、同平台，不可能与 TLS 握手矛盾。
+        # account 显式配了 user-agent 时尊重账号配置（登录态绑定要用）。
+        fp.setdefault("user-agent", _ua)
         fp.setdefault("oai-device-id", new_uuid())
         fp.setdefault("oai-session-id", new_uuid())
-        fp.setdefault("sec-ch-ua", '"Microsoft Edge";v="143", "Chromium";v="143", "Not A(Brand";v="24"')
-        fp.setdefault("sec-ch-ua-mobile", "?0")
-        fp.setdefault("sec-ch-ua-platform", '"Windows"')
         return fp
 
     def _headers(self, path: str, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
@@ -425,7 +499,7 @@ class OpenAIBackendAPI:
         ensure_ok(response, path)
         upload_meta = response.json()
         time.sleep(0.5)
-        response = self.session.put(
+        response = self._asset_session().put(
             upload_meta["upload_url"],
             headers={
                 "Content-Type": mime_type,
@@ -532,10 +606,12 @@ class OpenAIBackendAPI:
         return response
 
     def _parse_image_sse(self, response: requests.Response) -> Dict[str, Any]:
-        """从图片 SSE 里提取 conversation_id、file_ids、sediment_ids。"""
+        """从图片 SSE 里提取 conversation_id、file_ids、sediment_ids 及可能的拒答信息。"""
         conversation_id = ""
         file_ids: list[str] = []
         sediment_ids: list[str] = []
+        assistant_texts: list[str] = []
+        refusal_error: str | None = None
         timeout_secs = max(1.0, float(os.getenv("IMAGE_SSE_TIMEOUT_SECONDS") or "180"))
         deadline = time.monotonic() + timeout_secs
         pending = b""
@@ -565,11 +641,39 @@ class OpenAIBackendAPI:
                         continue
                     payload = line[5:].strip()
                     if payload == "[DONE]":
-                        return {"conversation_id": conversation_id, "file_ids": file_ids, "sediment_ids": sediment_ids}
+                        final_text = " ".join(t.strip() for t in assistant_texts if t.strip())
+                        if not refusal_error and is_content_policy_violation(final_text):
+                            refusal_error = final_text
+                        return {
+                            "conversation_id": conversation_id,
+                            "file_ids": file_ids,
+                            "sediment_ids": sediment_ids,
+                            "refusal_error": refusal_error,
+                        }
                     if not conversation_id:
                         match = re.search(r'"conversation_id"\s*:\s*"([^"]+)"', payload)
                         if match:
                             conversation_id = match.group(1)
+                    if "skipped_mainline" in payload:
+                        refusal_error = refusal_error or "OpenAI 内容策略跳过生图 (skipped_mainline)"
+                    if '"role": "assistant"' in payload or '"content_type": "text"' in payload or '"is_error": true' in payload:
+                        try:
+                            data = json.loads(payload)
+                            msg = data.get("message") or {}
+                            author = msg.get("author") or {}
+                            if author.get("role") == "assistant":
+                                content = msg.get("content") or {}
+                                for part in content.get("parts") or []:
+                                    if isinstance(part, str):
+                                        assistant_texts.append(part)
+                                        if is_content_policy_violation(part):
+                                            refusal_error = part
+                                if msg.get("metadata", {}).get("is_error"):
+                                    err_parts = content.get("parts") or []
+                                    if err_parts and isinstance(err_parts[0], str):
+                                        refusal_error = err_parts[0]
+                        except Exception:
+                            pass
                     for file_id in re.findall(r"(file[-_][A-Za-z0-9]+)", payload):
                         if file_id not in file_ids:
                             file_ids.append(file_id)
@@ -579,7 +683,15 @@ class OpenAIBackendAPI:
         finally:
             if response.quit_now:
                 response.quit_now.set()
-        return {"conversation_id": conversation_id, "file_ids": file_ids, "sediment_ids": sediment_ids}
+        final_text = " ".join(t.strip() for t in assistant_texts if t.strip())
+        if not refusal_error and is_content_policy_violation(final_text):
+            refusal_error = final_text
+        return {
+            "conversation_id": conversation_id,
+            "file_ids": file_ids,
+            "sediment_ids": sediment_ids,
+            "refusal_error": refusal_error,
+        }
 
     def _get_conversation(self, conversation_id: str) -> Dict[str, Any]:
         """获取完整 conversation 详情。"""
@@ -621,8 +733,56 @@ class OpenAIBackendAPI:
                  "sediment_ids": sediment_ids})
         return sorted(records, key=lambda item: item["create_time"])
 
+    def _check_conversation_refusal_or_finished(self, data: Dict[str, Any]) -> str | None:
+        """检查会话中是否存在拒答、风控拦截，或者助手已结束但未调用生图工具。"""
+        mapping = data.get("mapping") or {}
+        has_tool_records = bool(self._extract_image_tool_records(data))
+        if has_tool_records:
+            return None
+
+        has_in_progress = any(
+            (((n or {}).get("message") or {}).get("status") == "in_progress"
+             or (isinstance(n, dict) and n.get("status") == "in_progress"))
+            for n in mapping.values()
+            if isinstance(n, dict)
+        )
+        has_tool_calls = any(
+            (
+                (((n or {}).get("message") or {}).get("author") or {}).get("role") == "tool"
+                or bool(((n or {}).get("message") or {}).get("recipient"))
+                or (((n or {}).get("message") or {}).get("content") or {}).get("content_type") == "multimodal_text"
+            )
+            for n in mapping.values()
+            if isinstance(n, dict)
+        )
+
+        for message_id, node in mapping.items():
+            message = (node or {}).get("message") or {}
+            author = message.get("author") or {}
+            if author.get("role") != "assistant":
+                continue
+            content = message.get("content") or {}
+            parts = content.get("parts") or []
+            # 1. 检查 text 中是否命中内容政策
+            for part in parts:
+                if isinstance(part, str) and is_content_policy_violation(part):
+                    return part
+            # 2. 检查 code 中的 skipped_mainline
+            if "skipped_mainline" in str(content.get("text") or ""):
+                return "OpenAI 内容策略跳过生图 (skipped_mainline)"
+            # 3. 检查 is_error 标记
+            if message.get("metadata", {}).get("is_error") and parts:
+                return str(parts[0])
+            # 4. 只有在助手回合已明确结束 (end_turn is True) 时，且无进行中节点
+            if message.get("end_turn") is True and not has_in_progress:
+                text_parts = [str(p) for p in parts if isinstance(p, str) and p.strip()]
+                full_text = " ".join(text_parts)
+                if full_text and (is_content_policy_violation(full_text) or not has_tool_calls):
+                    return full_text
+        return None
+
     def _poll_image_results(self, conversation_id: str, timeout_secs: float = 120.0) -> tuple[list[str], list[str]]:
-        """轮询 conversation，直到拿到图片文件 id 或超时。"""
+        """轮询 conversation，直到拿到图片文件 id 或超时。若检测到拒答/结束，立即终止。"""
         start = time.time()
         last_sediment_ids: list[str] = []
         while time.time() - start < timeout_secs:
@@ -639,6 +799,17 @@ class OpenAIBackendAPI:
                 return file_ids, sediment_ids
             if sediment_ids:
                 return [], sediment_ids
+
+            # 核心优化：如果检测到拒答或助手已结束且无图，立即抛出异常停止 120 秒死等
+            refusal_reason = self._check_conversation_refusal_or_finished(conversation)
+            if refusal_reason:
+                logger.info({
+                    "event": "image_poll_early_stop_refusal",
+                    "conversation_id": conversation_id,
+                    "refusal": refusal_reason,
+                })
+                raise ContentPolicyViolationError(refusal_reason)
+
             time.sleep(4)
         return [], last_sediment_ids
 
@@ -747,7 +918,7 @@ class OpenAIBackendAPI:
             raise ValueError("response_format must be 'url' or 'b64_json'")
         data = []
         for url in urls:
-            response = self.session.get(url, timeout=120)
+            response = self._fetch_asset(url, timeout=120)
             ensure_ok(response, "image_download")
             if response_format == "b64_json":
                 data.append({"b64_json": base64.b64encode(response.content).decode()})
@@ -799,7 +970,10 @@ class OpenAIBackendAPI:
             fid for fid in file_ids
             if fid not in invalid_file_id_patterns and fid not in reference_file_ids
         ]
+        refusal_error = sse_result.get("refusal_error")
         if conversation_id and not file_ids and not sediment_ids:
+            if refusal_error:
+                raise ContentPolicyViolationError(refusal_error)
             polled_file_ids, polled_sediment_ids = self._poll_image_results(conversation_id)
             file_ids.extend([
                 item for item in polled_file_ids
@@ -834,6 +1008,8 @@ class OpenAIBackendAPI:
         urls = self._resolve_image_urls(conversation_id, file_ids, sediment_ids)
         logger.debug({"event": "image_final_urls", "conversation_id": conversation_id, "urls": urls})
         if not urls:
+            if refusal_error:
+                raise ContentPolicyViolationError(refusal_error)
             raise RuntimeError(
                 "no downloadable image result found; "
                 f"conversation_id={conversation_id}, file_ids={file_ids}, sediment_ids={sediment_ids}"
@@ -1311,10 +1487,13 @@ class OpenAIBackendAPI:
         yield from parse_sse_lines(response)
 
     def _bootstrap(self) -> None:
-        """预热首页，并提取 PoW 相关脚本引用。"""
-        response = self.session.get(
+        """预热首页，并提取 PoW 相关脚本引用。
+
+        必须走 _page_session（只带浏览器标准头）。复用 self.session 会把
+        OAI-* / Sec-Ch-Ua* 一起发出去，被 Cloudflare 托管挑战拦成 403。
+        """
+        response = self._page_session.get(
             self.base_url + "/",
-            headers=self._bootstrap_headers(),
             timeout=30,
         )
         ensure_ok(response, "bootstrap")

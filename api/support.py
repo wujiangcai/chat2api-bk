@@ -147,6 +147,9 @@ def raise_image_quota_error(exc: Exception) -> None:
     message = str(exc)
     if "no available image quota" in message.lower():
         raise HTTPException(status_code=429, detail={"error": "no available image quota"}) from exc
+    from services.openai_backend_api import is_content_policy_violation
+    if is_content_policy_violation(message):
+        raise HTTPException(status_code=400, detail={"error": f"OpenAI 内容安全策略拒绝: {message}"}) from exc
     raise HTTPException(status_code=502, detail={"error": message}) from exc
 
 
@@ -184,9 +187,30 @@ def start_limited_account_watcher(stop_event: Event) -> Thread:
                     account_service.refresh_accounts(limited_tokens)
             except Exception as exc:
                 print(f"[account-limited-watcher] fail {exc}")
+            try:
+                account_service.check_and_refresh_expiring_tokens()
+            except Exception as exc:
+                print(f"[token-keepalive-watcher] fail {exc}")
             stop_event.wait(interval_seconds)
 
     thread = Thread(target=worker, name="limited-account-watcher", daemon=True)
+    thread.start()
+    return thread
+
+
+def start_token_keepalive_watcher(stop_event: Event, interval_seconds: float | None = None) -> Thread:
+    if interval_seconds is None:
+        interval_seconds = config.refresh_account_interval_minute * 60
+
+    def worker() -> None:
+        while not stop_event.is_set():
+            try:
+                account_service.check_and_refresh_expiring_tokens()
+            except Exception as exc:
+                print(f"[token-keepalive-watcher] fail {exc}")
+            stop_event.wait(interval_seconds)
+
+    thread = Thread(target=worker, name="token-keepalive-watcher", daemon=True)
     thread.start()
     return thread
 

@@ -15,7 +15,21 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
-import { editImage, fetchAccounts, fetchMe, generateImage, type Account, type CurrentIdentity } from "@/lib/api";
+import {
+  downloadImageAsBase64,
+  editImage,
+  fetchAccounts,
+  fetchImageTask,
+  fetchMe,
+  generateImage,
+  imageTaskToLegacyResult,
+  resolveImageUrl,
+  submitImageEdit,
+  submitImageGeneration,
+  waitForImageTask,
+  type Account,
+  type CurrentIdentity,
+} from "@/lib/api";
 import { useAuthGuard } from "@/lib/use-auth-guard";
 import {
   clearImageConversations,
@@ -84,7 +98,7 @@ function createId() {
   return `${Date.now()}-${Math.random().toString(16).slice(2)}`;
 }
 
-function readFileAsDataUrl(file: File) {
+function readFileAsDataUrl(file: Blob | File) {
   return new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result || ""));
@@ -104,16 +118,44 @@ function dataUrlToFile(dataUrl: string, fileName: string, mimeType?: string) {
   return new File([bytes], fileName, { type: mimeType || matchedMimeType || "image/png" });
 }
 
-function buildReferenceImageFromResult(image: StoredImage, fileName: string): StoredReferenceImage | null {
-  if (!image.b64_json) {
-    return null;
+async function buildReferenceImageFromResult(image: StoredImage, fileName: string): Promise<StoredReferenceImage | null> {
+  if (image.b64_json) {
+    return {
+      name: fileName,
+      type: "image/png",
+      dataUrl: `data:image/png;base64,${image.b64_json}`,
+    };
   }
 
-  return {
-    name: fileName,
-    type: "image/png",
-    dataUrl: `data:image/png;base64,${image.b64_json}`,
-  };
+  if (image.url) {
+    try {
+      const base64 = await downloadImageAsBase64(image.url);
+      return {
+        name: fileName,
+        type: "image/png",
+        dataUrl: `data:image/png;base64,${base64}`,
+      };
+    } catch (err) {
+      console.warn("Failed to load reference image from url via downloadImageAsBase64:", err);
+      try {
+        const fullUrl = resolveImageUrl(image.url);
+        const res = await fetch(fullUrl);
+        if (res.ok) {
+          const blob = await res.blob();
+          const dataUrl = await readFileAsDataUrl(blob);
+          return {
+            name: fileName,
+            type: blob.type || "image/png",
+            dataUrl,
+          };
+        }
+      } catch (innerErr) {
+        console.warn("Failed to load reference image from url:", innerErr);
+      }
+    }
+  }
+
+  return null;
 }
 
 function pickFallbackConversationId(conversations: ImageConversation[]) {
@@ -128,56 +170,102 @@ function sortImageConversations(conversations: ImageConversation[]) {
 }
 
 async function recoverConversationHistory(items: ImageConversation[]) {
-  const normalized = items.map((conversation) => {
-    let changed = false;
+  const normalized: ImageConversation[] = [];
 
-    const turns = conversation.turns.map((turn) => {
-      if (turn.status !== "queued" && turn.status !== "generating") {
-        return turn;
+  for (const conversation of items) {
+    let changed = false;
+    const turns: ImageTurn[] = [];
+
+    for (const turn of conversation.turns) {
+      const hasUnresolvedTasks = turn.images.some(
+        (img) => (img.status === "loading" || (img.status === "error" && img.taskId && !img.url && !img.b64_json)),
+      );
+      if (!hasUnresolvedTasks && turn.status !== "queued" && turn.status !== "generating") {
+        turns.push(turn);
+        continue;
       }
 
-      const loadingCount = turn.images.filter((image) => image.status === "loading").length;
+      // Check if any loading or interrupted images have a taskId that finished in background
+      const updatedImages: StoredImage[] = [];
+      for (const img of turn.images) {
+        if ((img.status === "loading" || (img.status === "error" && !img.url && !img.b64_json)) && img.taskId) {
+          try {
+            const task = await fetchImageTask(img.taskId);
+            if (task.status === "completed" && task.result?.images?.length) {
+              const resImg = task.result.images[0];
+              const resolvedUrl = resImg.url ? resolveImageUrl(resImg.url) : undefined;
+              const resolvedOriginalUrl = resImg.original_url
+                ? resolveImageUrl(resImg.original_url)
+                : resolvedUrl;
+              updatedImages.push({
+                ...img,
+                status: "success",
+                url: resolvedUrl,
+                original_url: resolvedOriginalUrl || img.original_url,
+                b64_json: resImg.b64_json,
+                error: undefined,
+              });
+              changed = true;
+              continue;
+            } else if (task.status === "failed") {
+              updatedImages.push({
+                ...img,
+                status: "error",
+                error: task.error?.message || "生成失败",
+              });
+              changed = true;
+              continue;
+            }
+          } catch {
+            // Task fetch failed or offline
+          }
+        }
+        updatedImages.push(img);
+      }
+
+      const loadingCount = updatedImages.filter((image) => image.status === "loading").length;
       if (loadingCount > 0) {
-        const message = "页面刷新或任务中断，未完成的图片已标记为失败";
+        const message = "任务中断，可点击重试恢复";
         changed = true;
-        return {
+        turns.push({
           ...turn,
           status: "error" as const,
           error: message,
-          images: turn.images.map((image) =>
+          images: updatedImages.map((image) =>
             image.status === "loading" ? { ...image, status: "error" as const, error: message } : image,
           ),
-        };
+        });
+        continue;
       }
 
-      const failedCount = turn.images.filter((image) => image.status === "error").length;
-      const successCount = turn.images.filter((image) => image.status === "success").length;
+      const failedCount = updatedImages.filter((image) => image.status === "error").length;
+      const successCount = updatedImages.filter((image) => image.status === "success").length;
       const nextStatus: ImageTurnStatus =
         failedCount > 0 ? "error" : successCount > 0 ? "success" : "queued";
       const nextError = failedCount > 0 ? turn.error || `其中 ${failedCount} 张未成功生成` : undefined;
-      if (nextStatus === turn.status && nextError === turn.error) {
-        return turn;
+      if (nextStatus !== turn.status || nextError !== turn.error) {
+        changed = true;
       }
 
-      changed = true;
-      return {
+      turns.push({
         ...turn,
         status: nextStatus,
         error: nextError,
-      };
-    });
-
-    if (!changed) {
-      return conversation;
+        images: updatedImages,
+      });
     }
 
-    const lastTurn = turns.length > 0 ? turns[turns.length - 1] : null;
-    return {
-      ...conversation,
-      turns,
-      updatedAt: lastTurn?.createdAt || conversation.updatedAt,
-    };
-  });
+    if (!changed) {
+      normalized.push(conversation);
+    } else {
+      const lastTurn = turns.length > 0 ? turns[turns.length - 1] : null;
+      normalized.push({
+        ...conversation,
+        turns,
+        updatedAt: lastTurn?.createdAt || conversation.updatedAt,
+      });
+    }
+  }
 
   const changedConversations = normalized.filter((conversation, index) => conversation !== items[index]);
   if (changedConversations.length > 0) {
@@ -508,12 +596,13 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
   );
 
   const handleContinueEdit = useCallback(
-    (conversationId: string, image: StoredImage | StoredReferenceImage) => {
+    async (conversationId: string, image: StoredImage | StoredReferenceImage) => {
       const nextReferenceImage =
         "dataUrl" in image
           ? image
-          : buildReferenceImageFromResult(image, `conversation-${conversationId}-${Date.now()}.png`);
+          : await buildReferenceImageFromResult(image, `conversation-${conversationId}-${Date.now()}.png`);
       if (!nextReferenceImage) {
+        toast.error("载入参考图失败");
         return;
       }
 
@@ -608,20 +697,60 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
 
         let abortedTask = false;
         const tasks = pendingImages.map(async (pendingImage) => {
+          let currentTaskId = pendingImage.taskId;
           try {
-            const data =
-              queuedTurn.mode === "edit"
-                ? await editImage(referenceFiles, queuedTurn.prompt, queuedTurn.model, queuedTurn.size, controller.signal)
-                : await generateImage(queuedTurn.prompt, queuedTurn.model, queuedTurn.size, controller.signal);
-            const first = data.data?.[0];
-            if (!first?.b64_json) {
+            let completedTask;
+            if (currentTaskId) {
+              completedTask = await waitForImageTask(currentTaskId, controller.signal);
+            } else {
+              const submission =
+                queuedTurn.mode === "edit"
+                  ? await submitImageEdit(referenceFiles, queuedTurn.prompt, queuedTurn.model, queuedTurn.size, controller.signal)
+                  : await submitImageGeneration(queuedTurn.prompt, queuedTurn.model, queuedTurn.size, controller.signal);
+              currentTaskId = submission.taskId;
+
+              await updateConversation(
+                conversationId,
+                (current) => {
+                  const conversation = current ?? snapshot;
+                  return {
+                    ...conversation,
+                    turns: conversation.turns.map((turn) =>
+                      turn.id === queuedTurn.id
+                        ? {
+                            ...turn,
+                            images: turn.images.map((image) =>
+                              image.id === pendingImage.id ? { ...image, taskId: currentTaskId } : image,
+                            ),
+                          }
+                        : turn,
+                    ),
+                  };
+                },
+                { persist: true },
+              );
+
+              completedTask = await waitForImageTask(currentTaskId, controller.signal);
+            }
+
+            const legacy = await imageTaskToLegacyResult(completedTask);
+            const first = legacy.data?.[0];
+            if (!first?.url && !first?.b64_json) {
               throw new Error("未返回图片数据");
+            }
+
+            if (typeof window !== "undefined" && first.url) {
+              const preloader = new window.Image();
+              preloader.src = resolveImageUrl(first.url);
             }
 
             const nextImage: StoredImage = {
               id: pendingImage.id,
               status: "success",
+              url: first.url,
+              original_url: first.original_url || first.url,
               b64_json: first.b64_json,
+              taskId: currentTaskId,
             };
 
             await updateConversation(
@@ -641,7 +770,7 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
                   ),
                 };
               },
-              { persist: false },
+              { persist: true },
             );
 
             return nextImage;
@@ -655,6 +784,7 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
               id: pendingImage.id,
               status: isPaused ? "paused" : "error",
               error: isPaused ? undefined : message,
+              taskId: currentTaskId,
             };
 
             await updateConversation(
@@ -674,7 +804,7 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
                   ),
                 };
               },
-              { persist: false },
+              { persist: true },
             );
 
             throw error;
@@ -794,6 +924,87 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
     [runConversationQueue, updateConversation],
   );
 
+  const handleRetryTurn = useCallback(
+    async (conversationId: string, turnId: string) => {
+      await updateConversation(conversationId, (current) => {
+        if (!current) {
+          return current as unknown as ImageConversation;
+        }
+        return {
+          ...current,
+          updatedAt: new Date().toISOString(),
+          turns: current.turns.map((turn) => {
+            if (turn.id !== turnId) {
+              return turn;
+            }
+            return {
+              ...turn,
+              status: "queued" as const,
+              error: undefined,
+              images: turn.images.map((image) => ({
+                ...image,
+                status: image.status === "success" ? ("success" as const) : ("loading" as const),
+                error: undefined,
+              })),
+            };
+          }),
+        };
+      });
+      toast.info("已重新提交生成任务");
+      void runConversationQueue(conversationId);
+    },
+    [runConversationQueue, updateConversation],
+  );
+
+  const handleRetryImage = useCallback(
+    async (conversationId: string, turnId: string, imageId: string) => {
+      await updateConversation(conversationId, (current) => {
+        if (!current) {
+          return current as unknown as ImageConversation;
+        }
+        return {
+          ...current,
+          updatedAt: new Date().toISOString(),
+          turns: current.turns.map((turn) => {
+            if (turn.id !== turnId) {
+              return turn;
+            }
+            return {
+              ...turn,
+              status: "queued" as const,
+              error: undefined,
+              images: turn.images.map((img) =>
+                img.id === imageId ? { ...img, status: "loading" as const, error: undefined } : img,
+              ),
+            };
+          }),
+        };
+      });
+      toast.info("正在重新生成该图片...");
+      void runConversationQueue(conversationId);
+    },
+    [runConversationQueue, updateConversation],
+  );
+
+  const handlePopulateComposer = useCallback(
+    (turn: ImageTurn) => {
+      setImagePrompt(turn.prompt);
+      setImageMode(turn.mode);
+      setImageSize(turn.size || "");
+      if (turn.referenceImages && turn.referenceImages.length > 0) {
+        setReferenceImages(turn.referenceImages);
+        setReferenceImageFiles(
+          turn.referenceImages.map((img, idx) =>
+            dataUrlToFile(img.dataUrl, img.name || `ref-${idx + 1}.png`, img.type),
+          ),
+        );
+      }
+      textareaRef.current?.focus();
+      toast.success("已载入描述词与参数");
+    },
+    [],
+  );
+
   useEffect(() => {
     for (const conversation of conversations) {
       if (
@@ -871,7 +1082,7 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
 
   return (
     <>
-      <section className="mx-auto grid h-[calc(100dvh-5rem)] min-h-0 w-full max-w-[1380px] grid-cols-1 gap-3 px-3 pb-6 lg:grid-cols-[240px_minmax(0,1fr)]">
+      <section className="mx-auto grid h-[calc(100dvh-4rem)] sm:h-[calc(100dvh-5rem)] min-h-0 w-full max-w-[1380px] grid-cols-1 gap-2 sm:gap-3 px-2 sm:px-3 pb-2 sm:pb-6 lg:grid-cols-[240px_minmax(0,1fr)]">
         <div className="hidden h-full min-h-0 border-r border-stone-200/70 pr-3 lg:block">
           <ImageSidebar
             conversations={conversations}
@@ -886,9 +1097,9 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
         </div>
 
         <Dialog open={isHistoryOpen} onOpenChange={setIsHistoryOpen}>
-          <DialogContent className="flex h-[80vh] w-[92vw] max-w-[420px] flex-col overflow-hidden rounded-[32px] border-stone-200 bg-white p-0 shadow-2xl">
-            <DialogHeader className="px-6 pt-6 pb-2">
-              <DialogTitle className="flex items-center gap-2 text-lg font-bold">
+          <DialogContent className="flex h-[82vh] w-[94vw] max-w-[420px] flex-col overflow-hidden rounded-[28px] sm:rounded-[32px] border-stone-200 bg-white p-0 shadow-2xl">
+            <DialogHeader className="px-5 pt-5 pb-2">
+              <DialogTitle className="flex items-center gap-2 text-base font-bold sm:text-lg">
                 <History className="size-5" />
                 历史记录
               </DialogTitle>
@@ -915,36 +1126,48 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
           </DialogContent>
         </Dialog>
 
-        <div className="flex min-h-0 flex-col gap-3 sm:gap-4">
-          <div className="flex items-center justify-between gap-3 lg:hidden">
+        <div className="flex min-h-0 flex-col gap-2 sm:gap-4">
+          <div className="flex items-center justify-between gap-2 rounded-2xl bg-white/70 p-1.5 shadow-2xs backdrop-blur-xs lg:hidden">
             <Button
               variant="outline"
-              className="h-10 flex-1 rounded-2xl border-stone-200 bg-white/85 text-stone-700 shadow-sm"
+              size="sm"
+              className="h-8 rounded-xl border-stone-200 bg-white px-2.5 text-xs font-medium text-stone-700 shadow-xs"
               onClick={() => setIsHistoryOpen(true)}
             >
-              <History className="mr-2 size-4" />
-              历史记录 ({conversations.length})
+              <History className="mr-1.5 size-3.5" />
+              <span>历史</span>
+              <span className="ml-1 rounded-full bg-stone-100 px-1.5 py-0.5 text-[10px] text-stone-500">
+                {conversations.length}
+              </span>
             </Button>
-            <Button
-              className="h-10 rounded-2xl bg-stone-950 text-white shadow-sm"
-              onClick={handleCreateDraft}
-            >
-              <Plus className="size-4" />
-              新建
-            </Button>
-            <Button
-              variant="outline"
-              className="h-10 rounded-2xl border-stone-200 bg-white/85 px-3 text-stone-600 shadow-sm"
-              onClick={() => void handleClearHistory()}
-              disabled={conversations.length === 0}
-            >
-              <Trash2 className="size-4" />
-            </Button>
+            <div className="truncate px-1 text-center text-xs font-semibold text-stone-700 max-w-[150px]">
+              {selectedConversation?.title || "新对话"}
+            </div>
+            <div className="flex items-center gap-1">
+              <Button
+                size="sm"
+                className="h-8 rounded-xl bg-stone-950 px-2.5 text-xs font-semibold text-white shadow-xs"
+                onClick={handleCreateDraft}
+              >
+                <Plus className="mr-1 size-3.5" />
+                新建
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="size-8 rounded-xl p-0 text-stone-400 hover:text-rose-600"
+                onClick={() => void handleClearHistory()}
+                disabled={conversations.length === 0}
+                title="清空历史"
+              >
+                <Trash2 className="size-3.5" />
+              </Button>
+            </div>
           </div>
 
           <div
             ref={resultsViewportRef}
-            className="hide-scrollbar min-h-0 flex-1 overflow-y-auto px-2 py-3 sm:px-4 sm:py-4"
+            className="hide-scrollbar min-h-0 flex-1 overflow-y-auto px-1 py-2 sm:px-4 sm:py-4"
           >
             <ImageResults
               selectedConversation={selectedConversation}
@@ -952,6 +1175,9 @@ function ImagePageContent({ isAdmin }: { isAdmin: boolean }) {
               onContinueEdit={handleContinueEdit}
               onPauseTurn={handlePauseTurn}
               onResumeTurn={handleResumeTurn}
+              onRetryTurn={handleRetryTurn}
+              onRetryImage={handleRetryImage}
+              onPopulateComposer={handlePopulateComposer}
               formatConversationTime={formatConversationTime}
             />
           </div>

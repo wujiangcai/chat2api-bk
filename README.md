@@ -5,10 +5,19 @@
 
 ## 文档导航
 
+- [接口文档（图片生成 / 图片编辑）](docs/API.zh-CN.md)
+- [节点池评分 / 淘汰 / 自动补充](docs/NODE-POOL.zh-CN.md)
 - [生产 Compose 部署模板](deploy/production/README.md)
 - [中文部署与运维手册](docs/OPERATIONS.zh-CN.md)
 - [异步生图任务 / Cloudflare 524](docs/ASYNC-IMAGE-TASKS.md)
 - [功能状态清单](docs/feature-status.en.md)
+
+## 客户端 SDK
+
+- [Python SDK（零第三方依赖）](sdk/python/README.md) —— 单文件 `sdk/python/chatgpt2api_image.py`
+- [Node SDK（零依赖，Node 18+）](sdk/node/README.md) —— 单文件 `sdk/node/chatgpt2api-image.mjs`
+
+> 上文 `## API` 一节是简版速查，完整字段、错误码、异步模式与重试策略见 [接口文档](docs/API.zh-CN.md)。
 
 > [!WARNING]
 > 免责声明：

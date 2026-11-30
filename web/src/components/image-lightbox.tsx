@@ -1,14 +1,16 @@
 "use client";
 
-import { useCallback, useEffect } from "react";
+import { useCallback, useEffect, useState } from "react";
 import * as DialogPrimitive from "@radix-ui/react-dialog";
-import { ChevronLeft, ChevronRight, Download, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, Download, LoaderCircle, X } from "lucide-react";
 
+import { downloadImageFile } from "@/lib/download-image";
 import { cn } from "@/lib/utils";
 
 type LightboxImage = {
   id: string;
   src: string;
+  originalSrc?: string;
   sizeLabel?: string;
   dimensions?: string;
 };
@@ -31,6 +33,13 @@ export function ImageLightbox({
   const current = images[currentIndex];
   const hasPrev = currentIndex > 0;
   const hasNext = currentIndex < images.length - 1;
+  const [isLoaded, setIsLoaded] = useState(false);
+  const [isDownloading, setIsDownloading] = useState(false);
+
+  useEffect(() => {
+    setIsLoaded(false);
+    setIsDownloading(false);
+  }, [current?.src, open]);
 
   const goPrev = useCallback(() => {
     if (hasPrev) onIndexChange(currentIndex - 1);
@@ -57,13 +66,18 @@ export function ImageLightbox({
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [open, goPrev, goNext]);
 
-  const handleDownload = useCallback(() => {
-    if (!current) return;
-    const link = document.createElement("a");
-    link.href = current.src;
-    link.download = `image-${current.id}.png`;
-    link.click();
-  }, [current]);
+  const handleDownload = useCallback(async () => {
+    if (!current || isDownloading) return;
+    const downloadSrc = current.originalSrc || current.src;
+    if (!downloadSrc) return;
+    const filename = `image-${current.id}.png`;
+    setIsDownloading(true);
+    try {
+      await downloadImageFile(downloadSrc, filename);
+    } finally {
+      setIsDownloading(false);
+    }
+  }, [current, isDownloading]);
 
   if (!current) return null;
 
@@ -94,10 +108,18 @@ export function ImageLightbox({
             <button
               type="button"
               onClick={handleDownload}
-              className="inline-flex size-9 items-center justify-center rounded-full bg-black/50 text-white/90 transition hover:bg-black/70"
+              disabled={isDownloading}
+              className={cn(
+                "inline-flex size-9 items-center justify-center rounded-full bg-black/50 text-white/90 transition hover:bg-black/70",
+                isDownloading && "cursor-not-allowed opacity-70",
+              )}
               aria-label="下载图片"
             >
-              <Download className="size-4" />
+              {isDownloading ? (
+                <LoaderCircle className="size-4 animate-spin" />
+              ) : (
+                <Download className="size-4" />
+              )}
             </button>
             <DialogPrimitive.Close className="inline-flex size-9 items-center justify-center rounded-full bg-black/50 text-white/90 transition hover:bg-black/70">
               <X className="size-4" />
@@ -110,25 +132,44 @@ export function ImageLightbox({
             <button
               type="button"
               onClick={goPrev}
-              className="absolute left-4 z-10 inline-flex size-10 items-center justify-center rounded-full bg-black/40 text-white/90 transition hover:bg-black/60"
+              className="absolute left-2 sm:left-4 z-10 inline-flex size-9 sm:size-10 items-center justify-center rounded-full bg-black/40 text-white/90 transition hover:bg-black/60"
               aria-label="上一张"
             >
               <ChevronLeft className="size-5" />
             </button>
           )}
 
+          {/* 加载指示器 */}
+          {!isLoaded && (
+            <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+              <LoaderCircle className="size-8 animate-spin text-white/70" />
+            </div>
+          )}
+
           {/* image */}
           <div
-            className="flex max-h-[90vh] max-w-[90vw] items-center justify-center"
+            className="flex h-full w-full max-h-[88dvh] max-w-[92vw] sm:max-h-[90vh] sm:max-w-[90vw] items-center justify-center p-2"
             onClick={() => onOpenChange(false)}
           >
             <img
+              key={current.src}
               src={current.src}
               alt=""
-              className="max-h-[90vh] max-w-[90vw] rounded-lg object-contain"
+              loading="eager"
+              onLoad={() => setIsLoaded(true)}
+              className={cn(
+                "max-h-[85dvh] max-w-[90vw] sm:max-h-[90vh] sm:max-w-[90vw] rounded-lg object-contain transition-opacity duration-200",
+                isLoaded ? "opacity-100" : "opacity-0",
+              )}
               onClick={(e) => e.stopPropagation()}
-              draggable={false}
             />
+          </div>
+
+          {/* 移动端操作提示 */}
+          <div className="pointer-events-none absolute bottom-4 left-1/2 -translate-x-1/2 z-10 sm:hidden">
+            <span className="rounded-full bg-black/60 px-3.5 py-1.5 text-xs text-white/80 shadow-xs backdrop-blur-sm whitespace-nowrap">
+              点击右上角下载，或长按图片直接存入手机相册
+            </span>
           </div>
 
           {/* next */}
@@ -136,7 +177,7 @@ export function ImageLightbox({
             <button
               type="button"
               onClick={goNext}
-              className="absolute right-4 z-10 inline-flex size-10 items-center justify-center rounded-full bg-black/40 text-white/90 transition hover:bg-black/60"
+              className="absolute right-2 sm:right-4 z-10 inline-flex size-9 sm:size-10 items-center justify-center rounded-full bg-black/40 text-white/90 transition hover:bg-black/60"
               aria-label="下一张"
             >
               <ChevronRight className="size-5" />
