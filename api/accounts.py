@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Any
+
 from fastapi import APIRouter, Header, HTTPException, Query
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
@@ -51,7 +53,7 @@ class UserKeyUpdateRequest(BaseModel):
 
 
 class AccountCreateRequest(BaseModel):
-    tokens: list[str] = Field(default_factory=list)
+    tokens: list[Any] = Field(default_factory=list)
 
 
 class AccountDeleteRequest(BaseModel):
@@ -388,11 +390,27 @@ def create_router() -> APIRouter:
     @router.post("/api/accounts")
     async def create_accounts(body: AccountCreateRequest, authorization: str | None = Header(default=None)):
         require_admin(authorization)
-        tokens = [str(token or "").strip() for token in body.tokens if str(token or "").strip()]
+        tokens: list[Any] = []
+        access_tokens: list[str] = []
+        for token in body.tokens:
+            if isinstance(token, dict):
+                access_token = str(token.get("access_token") or "").strip()
+                if not access_token:
+                    continue
+                normalized = dict(token)
+                normalized["access_token"] = access_token
+                tokens.append(normalized)
+                access_tokens.append(access_token)
+                continue
+            access_token = str(token or "").strip()
+            if not access_token:
+                continue
+            tokens.append(access_token)
+            access_tokens.append(access_token)
         if not tokens:
             raise HTTPException(status_code=400, detail={"error": "tokens is required"})
         result = account_service.add_accounts(tokens)
-        refresh_result = account_service.refresh_accounts(tokens)
+        refresh_result = account_service.refresh_accounts(access_tokens)
         return {
             **result,
             "refreshed": refresh_result.get("refreshed", 0),
