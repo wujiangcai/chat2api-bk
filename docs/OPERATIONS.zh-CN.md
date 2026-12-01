@@ -166,6 +166,61 @@ docker compose --env-file .env.production up -d
 
 随后检查健康、迁移状态、管理端和一笔真实图片任务。回滚应用时 checkout 到已知稳定提交并重新构建；数据库发生不兼容迁移时按备份恢复，不要只回滚容器镜像。
 
+### 8.1 当前生产机（裸机 + systemd，非 Docker）
+
+`47.85.43.14` 上的 `/opt/chatgpt2api-bk` 是**裸机部署**，不是 git 仓库，也没有跑 Docker：
+
+- 进程：`/opt/chatgpt2api-bk/.venv/bin/uvicorn main:app --host 0.0.0.0 --port 8001`
+- 服务：`systemctl restart chatgpt2api`
+- 不纳入版本控制的运行时资产：`data/`（账号池、任务、图片）、`config.json`（含 `auth-key`）、`.venv/`
+
+> 该目录的 `web/` 源码与仓库主分支存在历史漂移，**不要**用整仓覆盖的方式部署，只同步后端目录。
+
+手工应急部署（只拷贝改动文件）：
+
+```bash
+# 本地
+git show HEAD:services/chatgpt_service.py > /tmp/svc.py
+scp /tmp/svc.py root@47.85.43.14:/tmp/svc.py
+# 服务器
+ssh root@47.85.43.14 '
+  cd /opt/chatgpt2api-bk &&
+  cp services/chatgpt_service.py services/chatgpt_service.py.bak_$(date +%Y%m%d_%H%M%S) &&
+  install -m 644 /tmp/svc.py services/chatgpt_service.py &&
+  systemctl restart chatgpt2api'
+```
+
+### 8.2 GitHub Actions 自动部署
+
+流水线：`.github/workflows/deploy.yml`（只同步 `services/ api/ utils/ main.py requirements.txt`，不碰 `web/` 与运行时数据）。
+
+启用步骤：
+
+1. 仓库 **Settings → Secrets and variables → Actions → Secrets** 添加：
+
+   | Secret | 说明 |
+   |---|---|
+   | `DEPLOY_SSH_HOST` | 服务器地址，如 `47.85.43.14` |
+   | `DEPLOY_SSH_USER` | 部署用户，如 `root` |
+   | `DEPLOY_SSH_PRIVATE_KEY` | 对应私钥全文（含 `BEGIN/END` 行） |
+   | `DEPLOY_SSH_PORT` | 可选，默认 22 |
+
+2. 同页 **Variables** 添加：
+
+   | Variable | 默认 | 说明 |
+   |---|---|---|
+   | `ENABLE_AUTO_DEPLOY` | 未设置 | 设为 `true` 才允许 push 自动部署 |
+   | `DEPLOY_TARGET_DIR` | `/opt/chatgpt2api-bk` | 部署目录 |
+   | `DEPLOY_SERVICE_NAME` | `chatgpt2api` | systemd 服务名 |
+
+3. 首次建议手动触发一次（Actions → Deploy Backend to Production → Run workflow），观察 `Sync backend files` 与 `Restart service and verify` 两步。
+
+`ENABLE_AUTO_DEPLOY` 未设置时，push 触发的任务会直接跳过，不会产生失败记录；手动触发始终可用。
+
+### 8.3 现有 Docker 发布流水线
+
+`.github/workflows/docker-publish.yml` 在打 `v*` tag 时构建多架构镜像推送到 GHCR，**与当前裸机生产无关**，保留给容器化部署场景使用。
+
 ## 9. 常见故障
 
 - 图片请求一直运行：检查代理、上游账号和 `IMAGE_SSE_TIMEOUT_SECONDS`；查看 Worker 日志和 dead-letter。

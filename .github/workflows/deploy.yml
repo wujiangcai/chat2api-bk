@@ -1,0 +1,74 @@
+name: Deploy Backend to Production
+
+# 只部署后端（services / api / utils / main.py），不碰 web/、data/、config.json、.venv。
+# push 触发默认关闭：仓库变量 ENABLE_AUTO_DEPLOY=true 时才自动跑，避免没配密钥时一直红叉。
+on:
+  push:
+    branches: [main]
+    paths:
+      - "services/**"
+      - "api/**"
+      - "utils/**"
+      - "main.py"
+      - "requirements.txt"
+      - ".github/workflows/deploy.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: ${{ vars.ENABLE_AUTO_DEPLOY == 'true' || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    env:
+      SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
+      SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
+      SSH_PORT: ${{ secrets.DEPLOY_SSH_PORT }}
+      TARGET_DIR: ${{ vars.DEPLOY_TARGET_DIR || '/opt/chatgpt2api-bk' }}
+      SERVICE: ${{ vars.DEPLOY_SERVICE_NAME || 'chatgpt2api' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate deploy configuration
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_PRIVATE_KEY }}
+        run: |
+          if [ -z "$SSH_HOST" ] || [ -z "$SSH_USER" ] || [ -z "$SSH_KEY" ]; then
+            echo "::error::需要 secrets.DEPLOY_SSH_HOST / DEPLOY_SSH_USER / DEPLOY_SSH_PRIVATE_KEY"
+            exit 1
+          fi
+          echo "deploy target: $SSH_USER@$SSH_HOST:$TARGET_DIR (service=$SERVICE)"
+
+      - name: Prepare SSH key
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "${{ secrets.DEPLOY_SSH_PRIVATE_KEY }}" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          PORT="${SSH_PORT:-22}"
+          ssh-keyscan -p "$PORT" "$SSH_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+          printf 'SSH_OPTS=-i %s/.ssh/id_deploy -p %s -o StrictHostKeyChecking=yes -o ConnectTimeout=15\n' "$HOME" "$PORT" >> "$GITHUB_ENV"
+
+      - name: Sync backend files
+        run: |
+          rsync -az --info=stats2 \
+            --exclude='__pycache__' --exclude='*.pyc' --exclude='.venv' \
+            -e "ssh $SSH_OPTS" \
+            services api utils main.py requirements.txt \
+            "$SSH_USER@$SSH_HOST:$TARGET_DIR/"
+
+      - name: Restart service and verify
+        run: |
+          ssh $SSH_OPTS "$SSH_USER@$SSH_HOST" \
+            "SERVICE='$SERVICE' TARGET_DIR='$TARGET_DIR' bash -s" <<'REMOTE'
+          set -euo pipefail
+          systemctl restart "$SERVICE"
+          sleep 4
+          systemctl is-active "$SERVICE"
+          KEY=$(python3 -c "import json;print(json.load(open('$TARGET_DIR/config.json'))['auth-key'])")
+          curl -fsS --max-time 8 http://127.0.0.1:8001/v1/models \
+            -H "Authorization: Bearer $KEY" | head -c 80
+          echo
+          REMOTE
