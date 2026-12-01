@@ -30,11 +30,11 @@ export default function RootLayout({
         }}
       >
         <Toaster position="top-center" richColors />
-        <main className="min-h-screen bg-[radial-gradient(circle_at_top_left,_rgba(255,255,255,0.92),_rgba(245,239,231,0.96)_42%,_rgba(240,235,227,0.99)_100%)] px-2 py-1.5 sm:px-6 sm:py-2 lg:px-8 text-stone-900">
-          <div className="mx-auto flex max-w-[1440px] flex-col gap-2 sm:gap-4">
+        <main className="min-h-screen bg-[radial-gradient(circle_at_top_left,_rgba(255,255,255,0.92),_rgba(245,239,231,0.96)_42%,_rgba(240,235,227,0.99)_100%)] px-4 py-2 text-stone-900 sm:px-6 lg:px-8">
+          <div className="mx-auto flex max-w-[1440px] flex-col gap-5">
             <TopNav />
             {children}
-            <footer className="flex flex-wrap items-center justify-center gap-2 sm:gap-3 py-2 text-[11px] sm:text-xs text-stone-400">
+            <footer className="flex flex-wrap items-center justify-center gap-3 pb-4 text-xs text-stone-400">
               <Link href="/legal/terms" className="transition hover:text-stone-700">用户协议</Link>
               <span>/</span>
               <Link href="/legal/privacy" className="transition hover:text-stone-700">隐私政策</Link>

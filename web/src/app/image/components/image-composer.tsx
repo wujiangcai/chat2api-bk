@@ -174,9 +174,9 @@ export function ImageComposer({
           </div>
         ) : null}
 
-        <div className="relative rounded-[24px] sm:rounded-[32px] border border-stone-200/90 bg-white shadow-xs">
+        <div className="relative rounded-[32px] border border-stone-200 bg-white">
           {isDragging ? (
-            <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center rounded-[24px] sm:rounded-[32px] border-2 border-dashed border-stone-400 bg-white/85 text-sm font-medium text-stone-700">
+            <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center rounded-[32px] border-2 border-dashed border-stone-400 bg-white/85 text-sm font-medium text-stone-700">
               松开以添加参考图
             </div>
           ) : null}
@@ -203,125 +203,106 @@ export function ImageComposer({
               }
               onKeyDown={(event) => {
                 if (event.key === "Enter" && !event.shiftKey) {
-                  if (typeof window !== "undefined" && window.innerWidth >= 640) {
-                    event.preventDefault();
-                    void onSubmit();
-                  }
+                  event.preventDefault();
+                  void onSubmit();
                 }
               }}
-              className="min-h-[84px] sm:min-h-[128px] max-h-[220px] resize-none rounded-[24px] sm:rounded-[32px] border-0 bg-transparent px-4 pt-4 pb-2 sm:px-6 sm:pt-6 sm:pb-3 text-sm sm:text-[15px] leading-6 sm:leading-7 text-stone-900 shadow-none placeholder:text-stone-400 focus-visible:ring-0"
+              className="min-h-[148px] resize-none rounded-[32px] border-0 bg-transparent px-6 pt-6 pb-20 text-[15px] leading-7 text-stone-900 shadow-none placeholder:text-stone-400 focus-visible:ring-0"
             />
-          </div>
 
-          <div className="border-t border-stone-100/90 px-3 py-2.5 sm:px-6 sm:py-3">
-            <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
-              <div className="hide-scrollbar flex items-center gap-1.5 overflow-x-auto py-0.5 sm:gap-2.5">
-                <div className="flex shrink-0 items-center rounded-full bg-stone-100/90 p-0.5">
-                  <button
-                    type="button"
-                    onClick={() => onModeChange("generate")}
-                    className={cn(
-                      "rounded-full px-2.5 py-1 text-xs font-medium transition sm:px-3 sm:py-1.5 sm:text-xs",
-                      mode === "generate" ? "bg-white text-stone-950 shadow-xs" : "text-stone-500 hover:text-stone-800",
-                    )}
-                  >
-                    文生图
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onModeChange("edit")}
-                    className={cn(
-                      "rounded-full px-2.5 py-1 text-xs font-medium transition sm:px-3 sm:py-1.5 sm:text-xs",
-                      mode === "edit" ? "bg-white text-stone-950 shadow-xs" : "text-stone-500 hover:text-stone-800",
-                    )}
-                  >
-                    图生图
-                  </button>
-                </div>
-
-                {mode === "edit" && (
-                  <Button
-                    type="button"
-                    variant="outline"
-                    className="h-7 shrink-0 rounded-full border-stone-200 bg-white px-2.5 text-xs font-medium text-stone-700 shadow-none sm:h-8 sm:px-3"
-                    onClick={onPickReferenceImage}
-                  >
-                    <ImagePlus className="size-3.5 mr-1" />
-                    <span>{referenceImages.length > 0 ? `参考图 (${referenceImages.length})` : "上传参考图"}</span>
-                  </Button>
-                )}
-
-                <div ref={sizeMenuRef} className="relative shrink-0">
-                  <button
-                    type="button"
-                    className="flex h-7 items-center gap-1 rounded-full border border-stone-200 bg-white px-2.5 text-xs font-medium text-stone-700 transition hover:bg-stone-50 sm:h-8 sm:px-3"
-                    onClick={() => setIsSizeMenuOpen((open) => !open)}
-                  >
-                    <span className="text-stone-400">比例:</span>
-                    <span className="font-semibold text-stone-800">{imageSize ? imageSize : "未指定"}</span>
-                    <ChevronDown className={cn("size-3.5 opacity-60 transition", isSizeMenuOpen && "rotate-180")} />
-                  </button>
-                  {isSizeMenuOpen ? (
-                    <div className="absolute bottom-[calc(100%+8px)] left-0 z-50 w-[170px] overflow-hidden rounded-2xl border border-stone-200 bg-white p-1.5 shadow-xl sm:w-[180px]">
-                      {imageSizeOptions.map((option) => {
-                        const active = option.value === imageSize;
-                        return (
-                          <button
-                            key={option.label}
-                            type="button"
-                            className={cn(
-                              "flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-left text-xs text-stone-700 transition hover:bg-stone-100 sm:text-sm",
-                              active && "bg-stone-100 font-semibold text-stone-950",
-                            )}
-                            onClick={() => {
-                              onImageSizeChange(option.value);
-                              setIsSizeMenuOpen(false);
-                            }}
-                          >
-                            <span>{option.label}</span>
-                            {active ? <Check className="size-3.5" /> : null}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  ) : null}
-                </div>
-
-                <div className="flex shrink-0 items-center gap-1 rounded-full border border-stone-200 bg-white px-2 py-0.5 sm:h-8 sm:px-2.5">
-                  <span className="text-[11px] text-stone-400 sm:text-xs">张数</span>
-                  <Input
-                    type="number"
-                    min="1"
-                    max="10"
-                    step="1"
-                    value={imageCount}
-                    onChange={(event) => onImageCountChange(event.target.value)}
-                    className="h-6 w-[32px] border-0 bg-transparent px-0 text-center text-xs font-semibold text-stone-800 shadow-none focus-visible:ring-0 sm:w-[40px]"
-                  />
-                </div>
-              </div>
-
-              <div className="flex items-center justify-between gap-2 sm:justify-end">
-                <div className="flex items-center gap-2">
-                  <div className="rounded-full bg-stone-100 px-2.5 py-1 text-[11px] font-medium text-stone-600 sm:text-xs">
-                    额度 {availableQuota}
+            <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-white via-white/95 to-transparent px-4 pb-4 pt-6 sm:px-6">
+              <div className="flex items-end justify-between gap-3">
+                <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2 sm:gap-3">
+                  {mode === "edit" && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      className="h-9 rounded-full border-stone-200 bg-white px-3 text-xs font-medium text-stone-700 shadow-none sm:h-10 sm:px-4 sm:text-sm"
+                      onClick={onPickReferenceImage}
+                    >
+                      <ImagePlus className="size-3.5 sm:size-4" />
+                      <span className="hidden sm:inline">{referenceImages.length > 0 ? "继续添加参考图" : "上传参考图"}</span>
+                      <span className="sm:hidden">{referenceImages.length > 0 ? "继续" : "上传"}</span>
+                    </Button>
+                  )}
+                  <div className="rounded-full bg-stone-100 px-2 py-1 text-[10px] font-medium text-stone-600 sm:px-3 sm:py-2 sm:text-xs">
+                    <span className="hidden xs:inline">剩余额度 </span>{availableQuota}
                   </div>
                   {activeTaskCount > 0 && (
-                    <div className="flex items-center gap-1 rounded-full bg-amber-50 px-2 py-1 text-[11px] font-medium text-amber-700 sm:gap-1.5 sm:px-2.5">
+                    <div className="flex items-center gap-1 rounded-full bg-amber-50 px-2 py-1 text-[10px] font-medium text-amber-700 sm:gap-1.5 sm:px-3 sm:py-2 sm:text-xs">
                       <LoaderCircle className="size-3 animate-spin" />
-                      <span>{activeTaskCount} 处理中</span>
+                      {activeTaskCount}<span className="hidden sm:inline"> 个任务处理中</span>
                     </div>
                   )}
+                  <div className="flex items-center gap-1.5 rounded-full border border-stone-200 bg-white px-2 py-0.5 sm:gap-2 sm:px-3 sm:py-1">
+                    <span className="text-[11px] font-medium text-stone-700 sm:text-sm">张数</span>
+                    <Input
+                      type="number"
+                      min="1"
+                      max="10"
+                      step="1"
+                      value={imageCount}
+                      onChange={(event) => onImageCountChange(event.target.value)}
+                      className="h-7 w-[40px] border-0 bg-transparent px-0 text-center text-xs font-medium text-stone-700 shadow-none focus-visible:ring-0 sm:h-8 sm:w-[64px] sm:text-sm"
+                    />
+                  </div>
+                  <div
+                    ref={sizeMenuRef}
+                    className="relative flex items-center gap-1.5 rounded-full border border-stone-200 bg-white px-2 py-0.5 text-[11px] sm:gap-2 sm:px-3 sm:py-1 sm:text-[13px]"
+                  >
+                    <span className="font-medium text-stone-700 sm:text-sm">比例</span>
+                    <button
+                      type="button"
+                      className="flex h-7 w-[110px] items-center justify-between bg-transparent text-left text-xs font-bold text-stone-700 sm:h-8 sm:w-[132px]"
+                      onClick={() => setIsSizeMenuOpen((open) => !open)}
+                    >
+                      <span className="truncate">{imageSizeLabel}</span>
+                      <ChevronDown className={cn("size-4 shrink-0 opacity-60 transition", isSizeMenuOpen && "rotate-180")} />
+                    </button>
+                    {isSizeMenuOpen ? (
+                      <div className="absolute bottom-[calc(100%+10px)] left-0 z-50 w-[170px] overflow-hidden rounded-3xl border border-white/80 bg-white p-2 shadow-[0_24px_80px_-32px_rgba(15,23,42,0.35)] sm:w-[186px]">
+                        {imageSizeOptions.map((option) => {
+                          const active = option.value === imageSize;
+                          return (
+                            <button
+                              key={option.label}
+                              type="button"
+                              className={cn(
+                                "flex w-full items-center justify-between rounded-2xl px-3 py-2 text-left text-sm text-stone-700 transition hover:bg-stone-100",
+                                active && "bg-stone-100 font-medium text-stone-950",
+                              )}
+                              onClick={() => {
+                                onImageSizeChange(option.value);
+                                setIsSizeMenuOpen(false);
+                              }}
+                            >
+                              <span>{option.label}</span>
+                              {active ? <Check className="size-4" /> : null}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : null}
+                  </div>
+
+                  <div className="flex items-center gap-1.5 sm:gap-2">
+                    <ModeButton active={mode === "generate"} onClick={() => onModeChange("generate")}>
+                      文生图
+                    </ModeButton>
+                    <ModeButton active={mode === "edit"} onClick={() => onModeChange("edit")}>
+                      图生图
+                    </ModeButton>
+                  </div>
                 </div>
 
                 <button
                   type="button"
                   onClick={() => void onSubmit()}
                   disabled={!prompt.trim() || (mode === "edit" && referenceImages.length === 0)}
-                  className="inline-flex size-8 shrink-0 items-center justify-center rounded-full bg-stone-950 text-white transition hover:bg-stone-800 disabled:cursor-not-allowed disabled:bg-stone-200 disabled:text-stone-400 sm:size-10"
+                  className="inline-flex size-9 shrink-0 items-center justify-center rounded-full bg-stone-950 text-white transition hover:bg-stone-800 disabled:cursor-not-allowed disabled:bg-stone-300 sm:size-11"
                   aria-label={mode === "edit" ? "编辑图片" : "生成图片"}
                 >
-                  <ArrowUp className="size-4" />
+                  <ArrowUp className="size-3.5 sm:size-4" />
                 </button>
               </div>
             </div>
@@ -329,5 +310,28 @@ export function ImageComposer({
         </div>
       </div>
     </div>
+  );
+}
+
+function ModeButton({
+  active,
+  children,
+  onClick,
+}: {
+  active: boolean;
+  children: string;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={cn(
+        "rounded-full px-2.5 py-1.5 text-xs font-medium transition sm:px-4 sm:py-2 sm:text-sm",
+        active ? "bg-stone-950 text-white" : "bg-stone-100 text-stone-600 hover:bg-stone-200",
+      )}
+    >
+      {children}
+    </button>
   );
 }

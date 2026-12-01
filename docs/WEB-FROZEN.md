@@ -54,9 +54,23 @@ web_dist/accounts\index.html
 
 这是历史上从 Windows 直接拷贝留下的产物。正常路径的 `web_dist/404/index.html`、`web_dist/accounts/index.html` 同时存在且可用，所以路由正常。**不要**为了"清理"去删除它们，删除反而可能让某些静态请求 404。
 
+## 源码已与线上对齐（2026-12-01）
+
+仓库 `web/` 已按线上 `web_dist` 对应的源码**全量对齐**，`diff -rq` 残差为 0：
+
+| 类别 | 内容 |
+|---|---|
+| 覆盖（10 个） | `image-composer/results/sidebar`、`image/page`、`layout`、`image-lightbox`、`top-nav`、`api.ts`、`request.ts`、`store/image-conversations.ts` |
+| 补入（3 个） | `settings/components/{base-url-card, proxy-settings-card, proxy-settings}.tsx` |
+| 移除（2 个） | `lib/download-image.ts`、`lib/friendly-error.ts`（线上源码未引用，属旧版残留） |
+
+对齐后 `npm run build` 实测：**编译成功、TypeScript 通过、18/18 静态页生成**。
+
+> 对齐用的是服务器 `web/`（源码），与 `web_dist/`（产物）同源。这意味着：**仓库源码 ≈ 线上界面**，重新构建不会再得到"另一个陌生的界面"。
+
 ## 想改前端怎么办
 
-当前策略是**前端冻结、只维护后端**（CI 也只同步后端目录）。
+当前策略仍是**前端冻结、只维护后端**（CI 只同步后端目录）。源码虽已对齐，但改代码 → 重新构建 → 替换产物这条链路**还没有在生产验证过**，所以默认不动。
 
 如果确实要改界面，按下面流程，不要直接覆盖 `web_dist/`：
 
