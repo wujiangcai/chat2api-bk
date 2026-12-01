@@ -146,6 +146,24 @@ curl http://47.85.43.14:8001/v1/images/edits \
 - `image file is empty` —— 文件为空
 - `n must be between 1 and 4`
 
+#### 回传原图保护（服务端自动处理）
+
+上游 ChatGPT 图片编辑偶尔会"认为无需改动"，把上传的参考图原样返回（同一份文件，或重新编码/缩放后的副本）。这类响应不是新生成的图，直接返回会污染商品图。
+
+服务端现已在结果落地前做**感知哈希（dHash）比对**：
+
+1. 对每个上传的 `image` 计算 64 位 dHash；
+2. 对每张返回结果计算 dHash，汉明距离 ≤ 5 视为"回传原图"；
+3. 命中后**不消耗账号健康度**（不计入 `auto_disable_consecutive_fail`），自动换一个账号重试，最多 2 次；
+4. 重试耗尽抛错，对外表现为 502，`detail.error` 为：
+   `upstream repeatedly returned the uploaded image unchanged`
+
+行为特征：
+
+- 日志出现 `image_edit_stream_echo_retry` 即为一次回传拦截，属于正常自愈；
+- 若某次请求明显变慢，多半就是走了这条重试路径（相当于多跑一次生成）；
+- 调用方**不需要**自己做原图比对，但建议保留自己的兜底校验（例如尺寸与请求尺寸严重不符时告警）。
+
 ### 3.4 `GET /v1/tasks/{task_id}`
 
 查询异步任务。

@@ -72,7 +72,17 @@ docker compose --env-file deploy/production/.env.production exec api \
 | `IMAGE_JOB_RETRY_DELAY_SECONDS` | `10` | 重试间隔 |
 | `IMAGE_JOB_STALE_RUNNING_SECONDS` | `900` | 回收卡死任务 |
 | `IMAGE_SSE_TIMEOUT_SECONDS` | `180` | ChatGPT Web SSE 总等待上限 |
-| `image_job_worker_count`（设置页） | `2` | 同时画几张图，1–8，保存立即生效。1GB 内存建议 2–3 |
+| `image_job_worker_count`（设置页） | `3` | 同时画几张图，1–8，保存立即生效。1GB 内存建议 2–3；2 核 4GB 建议 3–4 |
+
+**并发怎么定**：这是**队列级**并发，决定同时有多少个生图任务在跑。客户端一次提交的张数超过它，多出来的就在 `queued` 等待（`GET /v1/tasks/{id}` 可看到排队状态），不是卡死。
+
+判断依据：
+
+- 账号池规模：可用账号数应 ≥ 并发数 × 2，否则容易出现"无可用账号"等待；
+- 上游限流：并发拉高后若 `限流` 状态账号变多，就该回调；
+- 机器规格：2 核 3.6GB 实测 3 路稳定（单请求内存峰值约 120–200MB）。
+
+**回传原图重试的代价**：命中回传保护时，同一张图会多跑一次生成，耗时约翻倍。这属于上游行为，不是配置问题；调低并发并不能减少它，只能通过换提示词（要求明确改动）降低触发概率。
 
 `IMAGE_SSE_TIMEOUT_SECONDS` 防止上游建立连接后一直不返回 SSE 事件。弱网络可提高至 `240` 或 `300`；不建议设得无限大。超时会中止流并让任务进入既有失败/重试路径。
 

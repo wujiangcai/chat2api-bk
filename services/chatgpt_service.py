@@ -42,6 +42,58 @@ class ImageGenerationError(Exception):
     pass
 
 
+class ImageEchoError(ImageGenerationError):
+    """Upstream returned the uploaded reference image instead of a new render.
+
+    The ChatGPT image-edit backend occasionally answers with the input image
+    unchanged (same file, or a re-encoded/resized copy). That is not a broken
+    account, so it must not be counted against the account pool — but it also
+    must never be handed back to the caller as a successful generation.
+    """
+
+
+def _image_dhash(data: bytes) -> str | None:
+    """64-bit difference hash of an image, tolerant to re-encode/resize."""
+    try:
+        with Image.open(BytesIO(data)) as img:
+            gray = img.convert("L").resize((9, 8), Image.Resampling.LANCZOS)
+            pixels = list(gray.getdata())
+    except Exception:
+        return None
+    bits: list[str] = []
+    for row in range(8):
+        offset = row * 9
+        for col in range(8):
+            left = pixels[offset + col]
+            right = pixels[offset + col + 1]
+            bits.append("1" if left > right else "0")
+    return "".join(bits)
+
+
+def _dhash_distance(left: str, right: str) -> int:
+    return sum(a != b for a, b in zip(left, right))
+
+
+def _decode_b64_image(value: str) -> bytes | None:
+    try:
+        return base64.b64decode(value, validate=False)
+    except Exception:
+        return None
+
+
+def is_echoed_input(result_b64: str, input_dhashes: set[str], threshold: int = 5) -> bool:
+    """True when *result_b64* repeats one of the uploaded reference images."""
+    if not result_b64 or not input_dhashes:
+        return False
+    raw = _decode_b64_image(result_b64)
+    if not raw:
+        return False
+    candidate = _image_dhash(raw)
+    if candidate is None:
+        return False
+    return any(_dhash_distance(candidate, known) <= threshold for known in input_dhashes)
+
+
 def is_token_invalid_error(message: str) -> bool:
     text = str(message or "").lower()
     return (
@@ -579,6 +631,7 @@ class ChatGPTService:
             response_format: str = "b64_json",
             base_url: str | None = None,
             images: list[str] | None = None,
+            input_dhashes: set[str] | None = None,
     ) -> Iterator[dict[str, object]]:
         stream = self._new_backend(request_token).stream_image_chat_completions(
             prompt=prompt,
@@ -604,13 +657,29 @@ class ChatGPTService:
 
             formatted_result = self._stream_result_from_markdown(content, prompt, response_format, base_url, created)
             if formatted_result:
+                result_items = (
+                    formatted_result.get("data")
+                    if isinstance(formatted_result.get("data"), list)
+                    else []
+                )
+                if input_dhashes:
+                    echoed = any(
+                        isinstance(item, dict)
+                        and isinstance(item.get("b64_json"), str)
+                        and is_echoed_input(str(item["b64_json"]), input_dhashes)
+                        for item in result_items
+                    )
+                    if echoed:
+                        raise ImageEchoError(
+                            "upstream returned the uploaded reference image unchanged"
+                        )
                 yield {
                     "object": "image.generation.result",
                     "created": formatted_result.get("created"),
                     "model": model,
                     "index": index,
                     "total": total,
-                    "data": formatted_result.get("data") if isinstance(formatted_result.get("data"), list) else [],
+                    "data": result_items,
                 }
                 continue
 
@@ -1037,10 +1106,19 @@ class ChatGPTService:
         if not normalized_images:
             raise ImageGenerationError("image is required")
         encoded_images = self._encode_images(normalized_images)
+        input_dhashes: set[str] = set()
+        for image_data, _, _ in normalized_images:
+            if not image_data:
+                continue
+            fingerprint = _image_dhash(image_data)
+            if fingerprint:
+                input_dhashes.add(fingerprint)
+        echo_retry_cap = 2
 
         for index in range(1, n + 1):
             max_retries = max(1, min(len(self.account_service.list_tokens()), 5))
             attempts = 0
+            echo_attempts = 0
             while True:
                 try:
                     request_token = self.account_service.get_available_access_token()
@@ -1078,6 +1156,7 @@ class ChatGPTService:
                             response_format=response_format,
                             base_url=base_url,
                             images=encoded_images,
+                            input_dhashes=input_dhashes,
                     ):
                         emitted = True
                         emitted_for_request = True
@@ -1101,8 +1180,9 @@ class ChatGPTService:
                     attempts += 1
                     is_cf = is_cloudflare_block(str(exc))
                     is_policy = isinstance(exc, ContentPolicyViolationError) or is_content_policy_violation(str(exc))
-                    # CF 拦截与内容风控都不是账号损坏 —— 不能记到账号头上，避免 auto_disabled
-                    if is_cf or is_policy:
+                    is_echo = isinstance(exc, ImageEchoError)
+                    # CF 拦截、内容风控、回传原图都不是账号损坏 —— 不能记到账号头上，避免 auto_disabled
+                    if is_cf or is_policy or is_echo:
                         account = None
                     else:
                         account = self.account_service.mark_image_result(request_token, success=False)
@@ -1113,6 +1193,7 @@ class ChatGPTService:
                         "request_token": request_token,
                         "error": message,
                         "is_policy": is_policy,
+                        "is_echo": is_echo,
                         "quota": account.get("quota") if account else "protected",
                         "status": account.get("status") if account else "protected",
                     })
@@ -1129,6 +1210,25 @@ class ChatGPTService:
                                 "request_token": request_token,
                                 "consecutive_fail": account.get("consecutive_fail"),
                             })
+                        if is_echo:
+                            # The model decided "no change needed" and handed the input
+                            # back. Re-ask with another account, but cap it so a prompt
+                            # that always echoes cannot loop forever.
+                            if (
+                                echo_attempts < echo_retry_cap
+                                and self.account_service.has_available_account()
+                            ):
+                                echo_attempts += 1
+                                logger.warning({
+                                    "event": "image_edit_stream_echo_retry",
+                                    "index": index,
+                                    "echo_attempt": echo_attempts,
+                                    "last_error": message,
+                                })
+                                continue
+                            raise ImageGenerationError(
+                                "upstream repeatedly returned the uploaded image unchanged"
+                            ) from exc
                         if is_policy:
                             policy_retry_cap = 2
                             if attempts < policy_retry_cap and self.account_service.has_available_account():
