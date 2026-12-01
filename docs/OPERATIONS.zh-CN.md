@@ -221,6 +221,21 @@ ssh root@47.85.43.14 '
 
 `.github/workflows/docker-publish.yml` 在打 `v*` tag 时构建多架构镜像推送到 GHCR，**与当前裸机生产无关**，保留给容器化部署场景使用。
 
+### 8.4 前端冻结策略（重要）
+
+线上后台界面由 `/opt/chatgpt2api-bk/web_dist/` 提供（`api/support.py` 的 `WEB_DIST_DIR`），**不是** `web/out`、更不是 `web/`。
+
+- `web_dist/` 被 `.gitignore` 忽略，**不在版本控制里**，是最容易被误删的资产
+- 仓库 `web/` 与线上产物存在 100+ 文件差异，直接重新构建可能得到不一样的界面
+- 因此当前策略是**前端冻结、只维护后端**；`deploy.yml` 也只同步后端目录
+
+已做的保护（2026-12-01）：
+
+- 服务器 `backups/web_dist_20261201_132943.tar.gz`（产物）与 `backups/web_src_20261201_132943.tar.gz`（源码）
+- 本机 `Desktop/项目/归档/02-沉睡项目/_backups/chatgpt2api-web/` 同一份副本，SHA256 已校验一致
+
+恢复步骤、已知反斜杠文件瑕疵、以及确实需要改前端时的完整流程，见 [`WEB-FROZEN.md`](WEB-FROZEN.md)。
+
 ## 9. 常见故障
 
 - 图片请求一直运行：检查代理、上游账号和 `IMAGE_SSE_TIMEOUT_SECONDS`；查看 Worker 日志和 dead-letter。
